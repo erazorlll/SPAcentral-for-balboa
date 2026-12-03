@@ -220,7 +220,13 @@ async def test_single_speed_pump_has_one_speed(hass: HomeAssistant, spa) -> None
     assert state.attributes["percentage_step"] == 100
 
 
-async def test_light_can_be_switched(hass: HomeAssistant, spa) -> None:
+async def test_light_can_be_switched(
+    hass: HomeAssistant, spa, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from custom_components.spacentral_for_balboa.balboa import client as client_module
+
+    # Nothing answers the toggle here; keep the confirmation retries short.
+    monkeypatch.setattr(client_module, "TOGGLE_CONFIRM_TIMEOUT", 0.05)
     _, transport = spa
     assert hass.states.get("light.whirlpool_light_1").state == STATE_OFF
 
@@ -231,6 +237,29 @@ async def test_light_can_be_switched(hass: HomeAssistant, spa) -> None:
         blocking=True,
     )
     assert any(f[3:6].hex() == "bf1111" for f in transport.written)  # toggle light 1
+
+
+async def test_light_shows_the_requested_state_until_confirmed(
+    hass: HomeAssistant, spa, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """It must not flip back to off while the status still lags the toggle,
+    and must not keep claiming on once the switch was given up on."""
+    from custom_components.spacentral_for_balboa.balboa import client as client_module
+
+    monkeypatch.setattr(client_module, "TOGGLE_CONFIRM_TIMEOUT", 0.2)
+    call = hass.async_create_task(
+        hass.services.async_call(
+            Platform.LIGHT,
+            "turn_on",
+            {ATTR_ENTITY_ID: "light.whirlpool_light_1"},
+            blocking=True,
+        )
+    )
+    await asyncio.sleep(0.05)
+    assert hass.states.get("light.whirlpool_light_1").state == STATE_ON
+
+    await call
+    assert hass.states.get("light.whirlpool_light_1").state == STATE_OFF
 
 
 async def test_binary_sensors_follow_the_capture(hass: HomeAssistant, spa) -> None:

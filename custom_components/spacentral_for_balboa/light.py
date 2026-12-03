@@ -9,7 +9,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from . import SpaConfigEntry
-from .balboa import MAX_LIGHTS
+from .balboa import MAX_LIGHTS, ToggleItem
 from .entity import BalboaEntity
 
 
@@ -36,6 +36,15 @@ class BalboaLight(BalboaEntity, LightEntity):
 
     @property
     def is_on(self) -> bool:
+        """The requested state while a switch is in flight, then the reported one.
+
+        See `SpaClient.pending_on`: the status can lag the toggle by up to
+        2 s, and showing the old state in the meantime invites a second
+        press that switches the light straight back.
+        """
+        pending = self._client.pending_on(ToggleItem.light(self._index))
+        if pending is not None:
+            return pending
         return self.spa.is_light_on(self._index)
 
     async def async_turn_on(self, **kwargs: Any) -> None:

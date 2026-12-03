@@ -44,6 +44,10 @@ class BalboaAux(BalboaEntity, SwitchEntity):
 
     @property
     def is_on(self) -> bool:
+        """The requested state while a switch is in flight; see `BalboaLight.is_on`."""
+        pending = self._client.pending_on(ToggleItem.aux(self._index))
+        if pending is not None:
+            return pending
         return self.spa.is_aux_on(self._index)
 
     async def async_turn_on(self, **kwargs: Any) -> None:
@@ -61,15 +65,17 @@ class BalboaMister(BalboaEntity, SwitchEntity):
 
     @property
     def is_on(self) -> bool:
+        """The requested state while a switch is in flight; see `BalboaLight.is_on`."""
+        pending = self._client.pending_on(ToggleItem.MISTER)
+        if pending is not None:
+            return pending
         return bool(self.spa.status and self.spa.status.mister)
 
     async def async_turn_on(self, **kwargs: Any) -> None:
-        if not self.is_on:
-            await self._client.toggle_item(ToggleItem.MISTER)
+        await self._client.set_mister(True)
 
     async def async_turn_off(self, **kwargs: Any) -> None:
-        if self.is_on:
-            await self._client.toggle_item(ToggleItem.MISTER)
+        await self._client.set_mister(False)
 
 
 class BalboaFilterCycle2(BalboaEntity, SwitchEntity):

@@ -130,6 +130,11 @@ class SpaClient:
         self._pending_target_temperature: float | None = None
         self._target_write_generation = 0
 
+        # On/off toggles (lights, aux, mister): see `_set_on_off`.
+        self._on_off_locks: dict[ToggleItem, asyncio.Lock] = {}
+        self._on_off_generation: dict[ToggleItem, int] = {}
+        self._pending_on_off: dict[ToggleItem, bool] = {}
+
     # ── Properties ───────────────────────────────────────────────────────────
 
     @property
@@ -168,6 +173,16 @@ class SpaClient:
         reset rather than being masked forever.
         """
         return self._pending_target_temperature
+
+    def pending_on(self, item: ToggleItem) -> bool | None:
+        """The most recently requested on/off state of `item`, until confirmed.
+
+        Same purpose as `pending_target_temperature`: the status frame that
+        reflects a toggle can lag up to 2 s behind it, and without this the
+        entity would flip back to the old state in the meantime -- inviting
+        a second press that sends a second toggle and cancels the first.
+        """
+        return self._pending_on_off.get(item)
 
     @property
     def frames_read(self) -> int:
@@ -437,6 +452,11 @@ class SpaClient:
             self._status_event.clear()
             await self._status_event.wait()
 
+    async def _await_status_where(self, condition: Callable[[], bool]) -> None:
+        while not condition():
+            self._status_event.clear()
+            await self._status_event.wait()
+
     async def set_pump(self, index: int, speed: int) -> None:
         """Drive pump `index` to `speed` (0 = off).
 
@@ -470,19 +490,78 @@ class SpaClient:
         return current == wanted
 
     async def set_light(self, index: int, on: bool) -> None:
-        if self._state.is_light_on(index) == on:
-            _LOGGER.debug(
-                "%s: light %d already reports %s, not sending a toggle",
-                self.description,
-                index + 1,
-                "on" if on else "off",
-            )
-            return
-        await self._send(toggle(ToggleItem.light(index)))
+        await self._set_on_off(
+            ToggleItem.light(index), on, lambda: self._state.is_light_on(index)
+        )
 
     async def set_aux(self, index: int, on: bool) -> None:
-        if self._state.is_aux_on(index) != on:
-            await self._send(toggle(ToggleItem.aux(index)))
+        await self._set_on_off(
+            ToggleItem.aux(index), on, lambda: self._state.is_aux_on(index)
+        )
+
+    async def set_mister(self, on: bool) -> None:
+        await self._set_on_off(
+            ToggleItem.MISTER,
+            on,
+            lambda: bool(self._state.status and self._state.status.mister),
+        )
+
+    async def _set_on_off(
+        self, item: ToggleItem, on: bool, is_on: Callable[[], bool]
+    ) -> None:
+        """Switch an on/off item, confirming the toggle landed.
+
+        Used to send a single toggle and hope: a toggle lost to a bus
+        collision left the light off with nothing to retry it, and the entity
+        flipping back to the old state while the status lagged invited a
+        second press -- whose toggle, sent against a status that still showed
+        the old state, cancelled the first. Reported as a light that needs
+        several attempts and does not show the right state.
+
+        Unlike `_send_toggle_and_await_status` this waits for a status that
+        actually shows the wanted state, not just for the next one: a
+        status frame sent shortly after the toggle can still carry the old
+        state, and for an on/off item a premature retry is not harmless --
+        it switches the item straight back.
+
+        Calls for the same item run one after another, so each one judges
+        the state its predecessor left confirmed rather than a stale one.
+        Only the newest request matters: an older call still waiting for the
+        lock, or between attempts, stops as soon as a newer one exists.
+        """
+        generation = self._on_off_generation.get(item, 0) + 1
+        self._on_off_generation[item] = generation
+        self._pending_on_off[item] = on
+        self._notify()
+
+        def superseded() -> bool:
+            return self._on_off_generation[item] != generation
+
+        try:
+            async with self._on_off_locks.setdefault(item, asyncio.Lock()):
+                for _ in range(TOGGLE_LIMIT):
+                    if superseded():
+                        return
+                    if is_on() == on:
+                        return
+                    await self._send(toggle(item))
+                    with contextlib.suppress(TimeoutError):
+                        await asyncio.wait_for(
+                            self._await_status_where(lambda: is_on() == on),
+                            TOGGLE_CONFIRM_TIMEOUT,
+                        )
+                if not superseded() and is_on() != on:
+                    _LOGGER.warning(
+                        "%s: %s did not switch %s after %d toggles",
+                        self.description,
+                        item.name.lower(),
+                        "on" if on else "off",
+                        TOGGLE_LIMIT,
+                    )
+        finally:
+            if not superseded():
+                self._pending_on_off.pop(item, None)
+                self._notify()
 
     async def set_blower(self, speed: int) -> None:
         """Drive the blower to `speed`, toggling as needed."""

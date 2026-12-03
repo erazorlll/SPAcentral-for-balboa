@@ -284,12 +284,188 @@ async def test_toggle_item_passthrough(single_speed_state: SpaState) -> None:
 
 async def test_set_aux(single_speed_state: SpaState) -> None:
     client, transport = _client_with(single_speed_state)
+    _controller_follows_toggles(client)
     await client.set_aux(0, True)
-    assert parse_frame(transport.written[-1]).item is ToggleItem.AUX_1
+    assert [parse_frame(f).item for f in transport.written] == [ToggleItem.AUX_1]
+    assert client.state.is_aux_on(0)
+    assert client.pending_on(ToggleItem.AUX_1) is None
 
-    before = len(transport.written)
-    await client.set_aux(0, False)  # already off in the status
-    assert len(transport.written) == before
+    await client.set_aux(0, True)  # already on in the status
+    assert len(transport.written) == 1
+
+
+async def test_set_mister_confirms_like_a_light(single_speed_state: SpaState) -> None:
+    client, transport = _client_with(single_speed_state)
+    _controller_follows_toggles(client)
+    await client.set_mister(True)
+    assert [parse_frame(f).item for f in transport.written] == [ToggleItem.MISTER]
+    status = client.state.status
+    assert status is not None
+    assert status.mister
+
+
+def _report(client: SpaClient, **changes: object) -> None:
+    """Fold a status frame into the client, as the read loop would."""
+    status = client.state.status
+    assert status is not None
+    client._state = client._state.with_status(replace(status, **changes))  # type: ignore[arg-type]
+    client._status_event.set()
+
+
+def _flip(status: StatusUpdate, item: ToggleItem) -> dict[str, object]:
+    """The status fields a controller changes when it applies `item`."""
+    if item in (ToggleItem.LIGHT_1, ToggleItem.LIGHT_2):
+        lights = list(status.lights)
+        lights[item - ToggleItem.LIGHT_1] = not lights[item - ToggleItem.LIGHT_1]
+        return {"lights": tuple(lights)}
+    if item in (ToggleItem.AUX_1, ToggleItem.AUX_2):
+        aux = list(status.aux)
+        aux[item - ToggleItem.AUX_1] = not aux[item - ToggleItem.AUX_1]
+        return {"aux": tuple(aux)}
+    if item is ToggleItem.MISTER:
+        return {"mister": not status.mister}
+    raise AssertionError(f"unexpected toggle {item!r}")
+
+
+def _controller_follows_toggles(
+    client: SpaClient, *, drop: int = 0, delay: float = 0.0
+) -> None:
+    """Apply every toggle sent, except the first `drop` (lost to collisions),
+    reporting the result `delay` seconds later."""
+    original_send = client._send
+    seen = 0
+
+    def apply(item: ToggleItem) -> None:
+        status = client.state.status
+        assert status is not None
+        _report(client, **_flip(status, item))
+
+    async def send_and_apply(frame: bytes) -> None:
+        nonlocal seen
+        await original_send(frame)
+        seen += 1
+        if seen <= drop:
+            return
+        item = parse_frame(frame).item
+        if delay:
+            asyncio.get_running_loop().call_later(delay, apply, item)
+        else:
+            apply(item)
+
+    client._send = send_and_apply  # type: ignore[method-assign]
+
+
+async def test_set_light_retries_a_lost_toggle(single_speed_state: SpaState) -> None:
+    """Issue: toggling the light "sometimes the command is dropped". A toggle
+    lost to a bus collision used to be the end of it."""
+    client, transport = _client_with(single_speed_state)
+    _controller_follows_toggles(client, drop=1)
+
+    await client.set_light(0, True)
+
+    assert [parse_frame(f).item for f in transport.written] == [ToggleItem.LIGHT_1] * 2
+    assert client.state.is_light_on(0)
+    assert client.pending_on(ToggleItem.LIGHT_1) is None
+
+
+async def test_set_light_waits_for_a_late_status_instead_of_toggling_again(
+    single_speed_state: SpaState,
+) -> None:
+    """The first status after a toggle can still show the old state. Judging
+    by that one, as the pump loop does, would send a second toggle -- and for
+    an on/off item that switches the light straight back off."""
+    client, transport = _client_with(single_speed_state)
+    original_send = client._send
+
+    async def report_late(frame: bytes) -> None:
+        await original_send(frame)
+
+        async def controller() -> None:
+            await asyncio.sleep(0.005)
+            _report(client)  # a status still carrying the old state
+            await asyncio.sleep(0.01)
+            _report(client, lights=(True, False))
+
+        asyncio.get_running_loop().create_task(controller())
+
+    client._send = report_late  # type: ignore[method-assign]
+    await client.set_light(0, True)
+
+    assert len(transport.written) == 1
+    assert client.state.is_light_on(0)
+
+
+async def test_set_light_shows_the_requested_state_while_in_flight(
+    single_speed_state: SpaState,
+) -> None:
+    client, _transport = _client_with(single_speed_state)
+    notified = 0
+
+    def listener() -> None:
+        nonlocal notified
+        notified += 1
+
+    client.subscribe(listener)
+    task = asyncio.create_task(client.set_light(0, True))
+    await asyncio.sleep(0)
+    assert client.pending_on(ToggleItem.LIGHT_1) is True
+    assert notified == 1
+
+    await task
+    # never confirmed: the pending value must not mask that forever
+    assert client.pending_on(ToggleItem.LIGHT_1) is None
+    assert notified == 2
+
+
+async def test_set_light_gives_up_after_the_limit(
+    single_speed_state: SpaState, caplog: pytest.LogCaptureFixture
+) -> None:
+    client, transport = _client_with(single_speed_state)
+    await client.set_light(0, True)
+    assert len(transport.written) == TOGGLE_LIMIT
+    assert "did not switch on" in caplog.text
+
+
+async def test_repeated_presses_send_one_toggle(single_speed_state: SpaState) -> None:
+    """A second press while the first is still in flight must not send a
+    toggle of its own against the old state -- that cancelled the first."""
+    client, transport = _client_with(single_speed_state)
+    _controller_follows_toggles(client, delay=0.01)
+    await asyncio.gather(client.set_light(0, True), client.set_light(0, True))
+
+    assert len(transport.written) == 1
+    assert client.state.is_light_on(0)
+
+
+async def test_newest_request_wins(single_speed_state: SpaState) -> None:
+    """On, then off before the first is confirmed: the light ends up off."""
+    client, transport = _client_with(single_speed_state)
+    _controller_follows_toggles(client, delay=0.01)
+
+    first = asyncio.create_task(client.set_light(0, True))
+    await asyncio.sleep(0)
+    assert client.pending_on(ToggleItem.LIGHT_1) is True
+    second = asyncio.create_task(client.set_light(0, False))
+    await asyncio.sleep(0)
+    assert client.pending_on(ToggleItem.LIGHT_1) is False
+    await asyncio.gather(first, second)
+
+    assert not client.state.is_light_on(0)
+    assert client.pending_on(ToggleItem.LIGHT_1) is None
+    assert len(transport.written) == 2
+
+
+async def test_superseded_request_stops_retrying(single_speed_state: SpaState) -> None:
+    """An older call must not keep toggling once a newer one has taken over."""
+    client, transport = _client_with(single_speed_state)
+
+    first = asyncio.create_task(client.set_light(0, True))  # never confirmed
+    await asyncio.sleep(0)
+    await client.set_light(0, False)  # already off: nothing more to send
+    await first
+
+    assert len(transport.written) == 1
+    assert client.pending_on(ToggleItem.LIGHT_1) is None
 
 
 async def test_single_speed_pump_switches_on_with_one_toggle(

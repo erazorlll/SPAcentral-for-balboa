@@ -10,7 +10,7 @@ import asyncio
 from pathlib import Path
 
 import pytest
-from balboa.client import STALE_AFTER, SpaClient
+from balboa.client import STALE_AFTER, TOGGLE_LIMIT, SpaClient
 from balboa.const import HeatMode, TemperatureUnit, ToggleItem
 from balboa.framing import FrameReader
 from balboa.messages import (
@@ -292,9 +292,13 @@ async def test_set_light_only_toggles_when_needed(
         await client.set_light(0, False)  # already off
         assert len(transport.written) == before
 
+        # Nothing answers here, so it retries up to the limit; what matters
+        # is that it toggles light 1 only, and stops. (The background fault
+        # log sweep writes its own requests in the meantime.)
         await client.set_light(0, True)
-        assert len(transport.written) == before + 1
-        assert parse_frame(transport.written[-1]).item is ToggleItem.LIGHT_1
+        toggles = [f for f in transport.written[before:] if f[3:5] == b"\xbf\x11"]
+        assert 1 <= len(toggles) <= TOGGLE_LIMIT
+        assert all(parse_frame(f).item is ToggleItem.LIGHT_1 for f in toggles)
     finally:
         await client.disconnect()
 
