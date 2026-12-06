@@ -69,6 +69,14 @@ MAX_BACKOFF = 60.0
 #: hardware as the equipment switching on and immediately back off.
 TOGGLE_CONFIRM_TIMEOUT = 2.5
 TOGGLE_LIMIT = 4
+#: An on/off toggle (light, aux, mister) is resent only once this many status
+#: frames have arrived after it, all still showing the old state. In the
+#: recorded captures the change shows in the first or second status after a
+#: panel toggle; two more allow for frames a gateway had already buffered
+#: when the toggle went out. Waiting for evidence rather than for a timeout
+#: matters for an on/off item: a resend after a toggle that did land, merely
+#: reported late, switches the item straight back.
+TOGGLE_LOST_AFTER_STATUSES = 4
 #: Spacing between the four configuration requests, so we do not flood the bus.
 REQUEST_INTERVAL = 0.2
 #: A filter-cycle write's own confirmation request (or its answer) can be lost
@@ -122,6 +130,7 @@ class SpaClient:
 
         self._last_frame_at: float = 0.0
         self._last_status_at: float = 0.0
+        self._status_count = 0
         self._status_event = asyncio.Event()
         self._filter_cycles_event = asyncio.Event()
         self._last_fault_request: float = 0.0
@@ -518,16 +527,18 @@ class SpaClient:
         the old state, cancelled the first. Reported as a light that needs
         several attempts and does not show the right state.
 
-        Unlike `_send_toggle_and_await_status` this waits for a status that
-        actually shows the wanted state, not just for the next one: a
-        status frame sent shortly after the toggle can still carry the old
-        state, and for an on/off item a premature retry is not harmless --
-        it switches the item straight back.
+        For an on/off item a resend is only safe once the first toggle is
+        known to be lost: resending one that landed but is reported late
+        switches the item straight back. So unlike `set_pump` this does not
+        retry on a timeout; it resends only after `TOGGLE_LOST_AFTER_STATUSES`
+        status frames have arrived since the toggle, all still showing the
+        old state. A bus that falls silent meanwhile is waited out, up to
+        `TOGGLE_LIMIT` x `TOGGLE_CONFIRM_TIMEOUT`, rather than toggled into.
 
         Calls for the same item run one after another, so each one judges
         the state its predecessor left confirmed rather than a stale one.
-        Only the newest request matters: an older call still waiting for the
-        lock, or between attempts, stops as soon as a newer one exists.
+        Only the newest request matters: an older call stops at its next
+        check once a newer one exists, and leaves the pending state to it.
         """
         generation = self._on_off_generation.get(item, 0) + 1
         self._on_off_generation[item] = generation
@@ -537,26 +548,36 @@ class SpaClient:
         def superseded() -> bool:
             return self._on_off_generation[item] != generation
 
+        # Status frames counted when the last toggle went out.
+        sent_at: int | None = None
+
+        def toggle_lost() -> bool:
+            return (
+                sent_at is not None
+                and self._status_count - sent_at >= TOGGLE_LOST_AFTER_STATUSES
+            )
+
+        def settled() -> bool:
+            return is_on() == on or toggle_lost()
+
         try:
             async with self._on_off_locks.setdefault(item, asyncio.Lock()):
                 for _ in range(TOGGLE_LIMIT):
-                    if superseded():
+                    if superseded() or is_on() == on:
                         return
-                    if is_on() == on:
-                        return
-                    await self._send(toggle(item))
+                    if sent_at is None or toggle_lost():
+                        sent_at = self._status_count
+                        await self._send(toggle(item))
                     with contextlib.suppress(TimeoutError):
                         await asyncio.wait_for(
-                            self._await_status_where(lambda: is_on() == on),
-                            TOGGLE_CONFIRM_TIMEOUT,
+                            self._await_status_where(settled), TOGGLE_CONFIRM_TIMEOUT
                         )
                 if not superseded() and is_on() != on:
                     _LOGGER.warning(
-                        "%s: %s did not switch %s after %d toggles",
+                        "%s: %s did not switch %s",
                         self.description,
                         item.name.lower(),
                         "on" if on else "off",
-                        TOGGLE_LIMIT,
                     )
         finally:
             if not superseded():
@@ -721,6 +742,7 @@ class SpaClient:
             previous = self._state.status
             self._state = self._state.with_status(message)
             self._last_status_at = time.monotonic()
+            self._status_count += 1
             self._status_event.set()
             self._check_configured()
             # Ignore the clock ticking so listeners are not woken every minute.

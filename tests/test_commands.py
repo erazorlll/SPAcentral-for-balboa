@@ -8,10 +8,12 @@ installations even though it cannot be exercised on this hardware.
 from __future__ import annotations
 
 import asyncio
+import contextlib
+from collections.abc import AsyncIterator
 from dataclasses import replace
 
 import pytest
-from balboa.client import TOGGLE_LIMIT, SpaClient
+from balboa.client import TOGGLE_LIMIT, TOGGLE_LOST_AFTER_STATUSES, SpaClient
 from balboa.const import HeatMode, TemperatureRange, TemperatureUnit, ToggleItem
 from balboa.messages import (
     ControlConfiguration2,
@@ -309,7 +311,28 @@ def _report(client: SpaClient, **changes: object) -> None:
     status = client.state.status
     assert status is not None
     client._state = client._state.with_status(replace(status, **changes))  # type: ignore[arg-type]
+    client._status_count += 1
     client._status_event.set()
+
+
+@contextlib.asynccontextmanager
+async def _status_stream(client: SpaClient) -> AsyncIterator[None]:
+    """Keep status frames coming, as a live controller does every ~300 ms."""
+
+    async def tick() -> None:
+        # Paced by yielding, not by sleeping: Windows timers tick at ~15 ms,
+        # far coarser than the shortened test timeouts.
+        while True:
+            await asyncio.sleep(0)
+            _report(client)
+
+    task = asyncio.create_task(tick())
+    try:
+        yield
+    finally:
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
 
 
 def _flip(status: StatusUpdate, item: ToggleItem) -> dict[str, object]:
@@ -361,7 +384,8 @@ async def test_set_light_retries_a_lost_toggle(single_speed_state: SpaState) -> 
     client, transport = _client_with(single_speed_state)
     _controller_follows_toggles(client, drop=1)
 
-    await client.set_light(0, True)
+    async with _status_stream(client):
+        await client.set_light(0, True)
 
     assert [parse_frame(f).item for f in transport.written] == [ToggleItem.LIGHT_1] * 2
     assert client.state.is_light_on(0)
@@ -371,9 +395,10 @@ async def test_set_light_retries_a_lost_toggle(single_speed_state: SpaState) -> 
 async def test_set_light_waits_for_a_late_status_instead_of_toggling_again(
     single_speed_state: SpaState,
 ) -> None:
-    """The first status after a toggle can still show the old state. Judging
-    by that one, as the pump loop does, would send a second toggle -- and for
-    an on/off item that switches the light straight back off."""
+    """The first statuses after a toggle can still show the old state (a
+    gateway may have buffered them). Judging by those, as the pump loop does,
+    would send a second toggle -- and for an on/off item that switches the
+    light straight back off."""
     client, transport = _client_with(single_speed_state)
     original_send = client._send
 
@@ -381,9 +406,10 @@ async def test_set_light_waits_for_a_late_status_instead_of_toggling_again(
         await original_send(frame)
 
         async def controller() -> None:
-            await asyncio.sleep(0.005)
-            _report(client)  # a status still carrying the old state
-            await asyncio.sleep(0.01)
+            for _ in range(TOGGLE_LOST_AFTER_STATUSES - 1):
+                await asyncio.sleep(0)
+                _report(client)  # still carrying the old state
+            await asyncio.sleep(0)
             _report(client, lights=(True, False))
 
         asyncio.get_running_loop().create_task(controller())
@@ -420,10 +446,25 @@ async def test_set_light_shows_the_requested_state_while_in_flight(
 async def test_set_light_gives_up_after_the_limit(
     single_speed_state: SpaState, caplog: pytest.LogCaptureFixture
 ) -> None:
+    """Every toggle lost, while the controller keeps reporting: resend each."""
     client, transport = _client_with(single_speed_state)
-    await client.set_light(0, True)
+    async with _status_stream(client):
+        await client.set_light(0, True)
     assert len(transport.written) == TOGGLE_LIMIT
     assert "did not switch on" in caplog.text
+    assert client.pending_on(ToggleItem.LIGHT_1) is None
+
+
+async def test_set_light_never_resends_into_a_silent_bus(
+    single_speed_state: SpaState, caplog: pytest.LogCaptureFixture
+) -> None:
+    """No status since the toggle means no evidence it was lost -- it may just
+    be reported late. A resend then could switch the light straight back."""
+    client, transport = _client_with(single_speed_state)
+    await client.set_light(0, True)
+    assert len(transport.written) == 1
+    assert "did not switch on" in caplog.text
+    assert client.pending_on(ToggleItem.LIGHT_1) is None
 
 
 async def test_repeated_presses_send_one_toggle(single_speed_state: SpaState) -> None:
