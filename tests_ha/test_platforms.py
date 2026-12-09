@@ -32,7 +32,10 @@ from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
-from custom_components.spacentral_for_balboa.balboa.framing import FrameReader
+from custom_components.spacentral_for_balboa.balboa.framing import (
+    FrameReader,
+    build_frame,
+)
 from custom_components.spacentral_for_balboa.balboa.messages import (
     ControlConfiguration,
     ControlConfiguration2,
@@ -265,6 +268,46 @@ async def test_light_shows_the_requested_state_until_confirmed(
 async def test_binary_sensors_follow_the_capture(hass: HomeAssistant, spa) -> None:
     assert hass.states.get("binary_sensor.whirlpool_circulation_pump").state == STATE_ON
     assert hass.states.get("binary_sensor.whirlpool_heating").state == STATE_OFF
+
+
+async def test_hold_switch_toggles_and_tracks_the_controller(
+    hass: HomeAssistant, spa
+) -> None:
+    _, transport = spa
+    switch_id = "switch.whirlpool_hold_mode"
+    sensor_id = "binary_sensor.whirlpool_hold"
+    normal = _frames("ew11_idle", StatusUpdate)[0]
+    hold = build_frame(normal[2], normal[3:5], b"\x05" + normal[6:-2])
+    command = b"\xbf\x11\x3c\x00"
+    write = transport.write
+
+    async def write_and_confirm(frame: bytes) -> None:
+        await write(frame)
+        if frame[3:7] == command:
+            active = hass.states.get(switch_id).state == STATE_ON
+            transport._queue.put_nowait(normal if active else hold)
+
+    assert hass.states.get(switch_id).state == STATE_OFF
+    with patch.object(transport, "write", side_effect=write_and_confirm):
+        for action, expected in (
+            ("toggle", STATE_ON),
+            ("turn_on", STATE_ON),
+            ("toggle", STATE_OFF),
+            ("turn_off", STATE_OFF),
+        ):
+            await hass.services.async_call(
+                Platform.SWITCH, action, {ATTR_ENTITY_ID: switch_id}, blocking=True
+            )
+            assert hass.states.get(switch_id).state == expected
+            assert hass.states.get(sensor_id).state == expected
+
+    # Panel and timer changes arrive as unsolicited controller state.
+    for frame, expected in ((hold, STATE_ON), (normal, STATE_OFF)):
+        transport._queue.put_nowait(frame)
+        await hass.async_block_till_done()
+        assert hass.states.get(switch_id).state == expected
+
+    assert sum(frame[3:7] == command for frame in transport.written) == 2
 
 
 async def test_sensors_follow_the_capture(hass: HomeAssistant, spa) -> None:

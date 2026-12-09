@@ -5,7 +5,13 @@ from __future__ import annotations
 import asyncio
 
 import pytest
-from balboa.transport import GATEWAY_PORT, WIFI_MODULE_PORT, SerialTransport, TcpTransport
+from balboa.transport import (
+    GATEWAY_PORT,
+    WIFI_MODULE_PORT,
+    FrameNotSentError,
+    SerialTransport,
+    TcpTransport,
+)
 
 
 @pytest.fixture
@@ -75,7 +81,7 @@ async def test_tcp_read_without_connect_raises() -> None:
 
 
 async def test_tcp_write_without_connect_raises() -> None:
-    with pytest.raises(ConnectionError, match="not connected"):
+    with pytest.raises(FrameNotSentError, match="not connected"):
         await TcpTransport("127.0.0.1", 1).write(b"x")
 
 
@@ -103,6 +109,6 @@ async def test_serial_read_write_without_connect_raise() -> None:
     transport = SerialTransport("/dev/null")
     with pytest.raises(ConnectionError, match="not connected"):
         await transport.read()
-    with pytest.raises(ConnectionError, match="not connected"):
+    with pytest.raises(FrameNotSentError, match="not connected"):
         await transport.write(b"x")
     await transport.close()  # must not raise

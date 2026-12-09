@@ -219,6 +219,9 @@
       }
     },
     "switch": {
+      "hold_mode": {
+        "name": "Wartungsmodus"
+      },
       "aux_1": {
         "name": "Zusatz 1"
       },
