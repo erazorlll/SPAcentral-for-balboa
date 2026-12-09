@@ -24,15 +24,20 @@ from homeassistant.const import (
     CONF_PORT,
     STATE_OFF,
     STATE_ON,
+    STATE_UNAVAILABLE,
     Platform,
 )
-from homeassistant.core import HomeAssistant
+from homeassistant.core import Event, EventStateChangedData, HomeAssistant, callback
 from homeassistant.data_entry_flow import FlowResultType
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers.event import async_track_state_change_event
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
-from custom_components.spacentral_for_balboa.balboa.framing import FrameReader
+from custom_components.spacentral_for_balboa.balboa.framing import (
+    FrameReader,
+    build_frame,
+)
 from custom_components.spacentral_for_balboa.balboa.messages import (
     ControlConfiguration,
     ControlConfiguration2,
@@ -102,6 +107,9 @@ class ReplayTransport(Transport):
             # x FILTER_CYCLES_WRITE_RETRIES) because this fake transport never
             # answers anything on its own.
             self._queue.put_nowait(data)
+
+    def feed(self, frame: bytes) -> None:
+        self._queue.put_nowait(frame)
 
     async def close(self) -> None:
         self._connected = False
@@ -273,6 +281,51 @@ async def test_sensors_follow_the_capture(hass: HomeAssistant, spa) -> None:
     assert hass.states.get("sensor.whirlpool_temperature_range").state == "high"
     # key `spa_time`, but the entity id follows its translated name "Spa clock"
     assert hass.states.get("sensor.whirlpool_spa_clock").state == "14:05"
+
+
+async def test_water_temperature_survives_missing_readings_but_not_disconnect(
+    hass: HomeAssistant, spa
+) -> None:
+    _, transport = spa
+    sensor_id = "sensor.whirlpool_water_temperature"
+    climate_id = "climate.whirlpool"
+    original = _frames("ew11_idle", StatusUpdate)[0]
+    payload = bytearray(original[5:-2])
+    payload[2] = 0xFF
+    payload[13] &= ~0x02  # Circulation stopped.
+    missing = build_frame(original[2], original[3:5], bytes(payload))
+
+    assert hass.states.get(sensor_id).attributes["temperature_stale"] is False
+    transport.feed(missing)
+    await hass.async_block_till_done()
+    assert hass.states.get(sensor_id).state == "33.5"
+    assert hass.states.get(sensor_id).attributes["temperature_stale"] is True
+    assert hass.states.get(climate_id).attributes["current_temperature"] == 33.5
+    assert hass.states.get("binary_sensor.whirlpool_circulation_pump").state == STATE_OFF
+
+    transport.feed(original)  # A fresh reading can have the same value.
+    await hass.async_block_till_done()
+    assert hass.states.get(sensor_id).state == "33.5"
+    assert hass.states.get(sensor_id).attributes["temperature_stale"] is False
+
+    transport.feed(missing)
+    await hass.async_block_till_done()
+    unavailable = asyncio.Event()
+
+    @callback
+    def on_sensor_state_change(event: Event[EventStateChangedData]) -> None:
+        new_state = event.data["new_state"]
+        if new_state is not None and new_state.state == STATE_UNAVAILABLE:
+            unavailable.set()
+
+    unsubscribe = async_track_state_change_event(hass, sensor_id, on_sensor_state_change)
+    try:
+        transport.feed(b"")  # EOF while displaying a cached value.
+        await asyncio.wait_for(unavailable.wait(), timeout=3)
+    finally:
+        unsubscribe()
+    assert hass.states.get(sensor_id).state == STATE_UNAVAILABLE
+    assert hass.states.get(climate_id).state == STATE_UNAVAILABLE
 
 
 async def test_unload_leaves_nothing_behind(hass: HomeAssistant, spa) -> None:

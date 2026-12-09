@@ -87,8 +87,7 @@ class BalboaClimate(BalboaEntity, ClimateEntity):
 
     @property
     def current_temperature(self) -> float | None:
-        """None while the controller has not measured yet, e.g. after power-up."""
-        return self.spa.status.current_temperature if self.spa.status else None
+        return self.spa.water_temperature
 
     @property
     def target_temperature(self) -> float | None:

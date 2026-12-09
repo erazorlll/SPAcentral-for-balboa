@@ -40,7 +40,7 @@ SENSORS: tuple[BalboaSensorDescription, ...] = (
         key="water_temperature",
         device_class=SensorDeviceClass.TEMPERATURE,
         state_class=SensorStateClass.MEASUREMENT,
-        value=lambda state: state.status.current_temperature if state.status else None,
+        value=lambda state: state.water_temperature,
     ),
     BalboaSensorDescription(
         key="target_temperature",
@@ -122,6 +122,12 @@ class BalboaSensor(BalboaEntity, SensorEntity):
     @property
     def native_value(self) -> float | str | None:
         return self.entity_description.value(self.spa)
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any] | None:
+        if self.entity_description.key == "water_temperature":
+            return {"temperature_stale": self.spa.water_temperature_stale}
+        return None
 
 
 class BalboaLastFault(BalboaEntity, SensorEntity):
