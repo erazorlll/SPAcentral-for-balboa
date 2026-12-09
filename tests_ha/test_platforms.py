@@ -27,7 +27,7 @@ from homeassistant.const import (
     STATE_UNAVAILABLE,
     Platform,
 )
-from homeassistant.core import HomeAssistant
+from homeassistant.core import Event, EventStateChangedData, HomeAssistant, callback
 from homeassistant.data_entry_flow import FlowResultType
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
@@ -311,9 +311,14 @@ async def test_water_temperature_survives_missing_readings_but_not_disconnect(
     transport.feed(missing)
     await hass.async_block_till_done()
     unavailable = asyncio.Event()
-    unsubscribe = async_track_state_change_event(
-        hass, sensor_id, lambda _event: unavailable.set()
-    )
+
+    @callback
+    def on_sensor_state_change(event: Event[EventStateChangedData]) -> None:
+        new_state = event.data["new_state"]
+        if new_state is not None and new_state.state == STATE_UNAVAILABLE:
+            unavailable.set()
+
+    unsubscribe = async_track_state_change_event(hass, sensor_id, on_sensor_state_change)
     try:
         transport.feed(b"")  # EOF while displaying a cached value.
         await asyncio.wait_for(unavailable.wait(), timeout=3)
