@@ -1,4 +1,4 @@
-"""Auxiliary outputs and the mister.
+"""Auxiliary outputs, the mister, HOLD and filter control.
 
 Pumps and the blower are fans, not switches -- see fan.py.
 """
@@ -11,10 +11,11 @@ from typing import Any
 from homeassistant.components.switch import SwitchEntity
 from homeassistant.const import EntityCategory
 from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from . import SpaConfigEntry
-from .balboa import MAX_AUX, ToggleItem
+from .balboa import MAX_AUX, HoldCommandError, ToggleItem
 from .entity import BalboaEntity
 
 
@@ -32,7 +33,35 @@ async def async_setup_entry(
     # Always added: see the note in time.py -- the filter cycle frame can be
     # lost, and platform setup does not run again.
     entities.append(BalboaFilterCycle2(entry))
+    entities.append(BalboaHold(entry))
     async_add_entities(entities)
+
+
+class BalboaHold(BalboaEntity, SwitchEntity):
+    """The controller-confirmed HOLD mode."""
+
+    def __init__(self, entry: SpaConfigEntry) -> None:
+        super().__init__(entry, "hold_mode")
+
+    @property
+    def available(self) -> bool:
+        return self._client.hold_state is not None
+
+    @property
+    def is_on(self) -> bool | None:
+        return self._client.hold_state
+
+    async def _set(self, on: bool) -> None:
+        try:
+            await self._client.set_hold(on)
+        except HoldCommandError as err:
+            raise HomeAssistantError(str(err)) from err
+
+    async def async_turn_on(self, **kwargs: Any) -> None:
+        await self._set(True)
+
+    async def async_turn_off(self, **kwargs: Any) -> None:
+        await self._set(False)
 
 
 class BalboaAux(BalboaEntity, SwitchEntity):

@@ -11,7 +11,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 
-from .base import Transport
+from .base import FrameNotSentError, Transport
 
 __all__ = ["GATEWAY_PORT", "WIFI_MODULE_PORT", "TcpTransport"]
 
@@ -57,7 +57,7 @@ class TcpTransport(Transport):
 
     async def write(self, data: bytes) -> None:
         if self._writer is None or self._writer.is_closing():
-            raise ConnectionError("not connected")
+            raise FrameNotSentError("not connected")
         try:
             self._writer.write(data)
             await self._writer.drain()

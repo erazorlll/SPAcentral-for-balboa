@@ -280,6 +280,7 @@ class StatusUpdate(Message):
     minute: int
     current_temperature: float | None
     target_temperature: float | None
+    normal_operation: bool = False
 
 
 # ── Parsing ───────────────────────────────────────────────────────────────────
@@ -322,7 +323,7 @@ def _parse_status(channel: int, raw: bytes, data: bytes) -> Message:
     return StatusUpdate(
         channel=channel,
         raw=raw,
-        hold=bool(data[0] & 0x05),
+        hold=data[0] == 0x05,
         priming=data[1] == 0x01,
         heat_mode=heat_mode,
         notification=notification,
@@ -350,6 +351,7 @@ def _parse_status(channel: int, raw: bytes, data: bytes) -> Message:
         minute=data[4],
         current_temperature=current,
         target_temperature=target,
+        normal_operation=data[0] == 0x00 and data[1] in (0x00, 0x03),
     )
 
 

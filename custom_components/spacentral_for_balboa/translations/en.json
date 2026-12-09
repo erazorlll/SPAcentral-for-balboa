@@ -219,6 +219,9 @@
       }
     },
     "switch": {
+      "hold_mode": {
+        "name": "Hold mode"
+      },
       "aux_1": {
         "name": "Auxiliary 1"
       },

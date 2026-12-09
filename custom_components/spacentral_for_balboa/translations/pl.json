@@ -188,6 +188,9 @@
       }
     },
     "switch": {
+      "hold_mode": {
+        "name": "Wstrzymanie"
+      },
       "aux_1": {
         "name": "Wyjście dodatkowe 1"
       },

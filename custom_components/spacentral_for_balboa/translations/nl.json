@@ -188,6 +188,9 @@
       }
     },
     "switch": {
+      "hold_mode": {
+        "name": "Vasthouden"
+      },
       "aux_1": {
         "name": "Extra 1"
       },

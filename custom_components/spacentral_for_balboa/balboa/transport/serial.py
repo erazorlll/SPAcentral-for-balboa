@@ -10,7 +10,7 @@ from __future__ import annotations
 import asyncio
 from typing import Any
 
-from .base import Transport
+from .base import FrameNotSentError, Transport
 
 __all__ = ["BAUD_RATE", "SerialTransport"]
 
@@ -64,7 +64,7 @@ class SerialTransport(Transport):
 
     async def write(self, data: bytes) -> None:
         if self._writer is None:
-            raise ConnectionError("not connected")
+            raise FrameNotSentError("not connected")
         try:
             self._writer.write(data)
             await self._writer.drain()

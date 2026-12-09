@@ -38,11 +38,11 @@ from .messages import (
     toggle,
 )
 from .state import SpaState
-from .transport import Transport
+from .transport import FrameNotSentError, Transport
 
 _LOGGER = logging.getLogger(__name__)
 
-__all__ = ["SpaClient"]
+__all__ = ["HoldCommandError", "SpaClient"]
 
 #: Status frames arrive roughly every 300 ms; the largest gap measured on real
 #: hardware was 2.0 s. Five seconds is a safe margin that still notices a frozen
@@ -105,6 +105,10 @@ CONFIGURATION_RETRIES = 4
 CONFIGURATION_RETRY_DELAY = 3.0
 
 
+class HoldCommandError(RuntimeError):
+    """The HOLD command could not be completed safely."""
+
+
 class SpaClient:
     """Talks to one spa controller.
 
@@ -128,6 +132,7 @@ class SpaClient:
         self._configured = asyncio.Event()
         self._shutdown = False
 
+        self._connection_generation = 0
         self._last_frame_at: float = 0.0
         self._last_status_at: float = 0.0
         self._status_count = 0
@@ -138,6 +143,9 @@ class SpaClient:
 
         self._pending_target_temperature: float | None = None
         self._target_write_generation = 0
+
+        self._hold_lock = asyncio.Lock()
+        self._unconfirmed_hold_target: bool | None = None
 
         # On/off toggles (lights, aux, mister): see `_set_on_off`.
         self._on_off_locks: dict[ToggleItem, asyncio.Lock] = {}
@@ -168,6 +176,21 @@ class SpaClient:
         if not self._transport.connected or not self._last_frame_at:
             return False
         return time.monotonic() - self._last_frame_at < STALE_AFTER
+
+    @property
+    def hold_state(self) -> bool | None:
+        """HOLD state for the current connection, if fresh and recognized."""
+        if (
+            self._shutdown
+            or not self.connected
+            or not self._last_status_at
+            or time.monotonic() - self._last_status_at >= STALE_AFTER
+        ):
+            return None
+        status = self._state.status
+        if status is None or not (status.hold or status.normal_operation):
+            return None
+        return status.hold
 
     @property
     def pending_target_temperature(self) -> float | None:
@@ -498,6 +521,67 @@ class SpaClient:
             return (current != 0) == (wanted != 0)
         return current == wanted
 
+    async def set_hold(self, on: bool) -> None:
+        """Reach the requested HOLD state using a verified toggle."""
+        if self._hold_lock.locked():
+            raise HoldCommandError("A HOLD command is already in progress")
+        async with self._hold_lock:
+            status_count = self._status_count
+            try:
+                await self._toggle_hold_once(on)
+            except FrameNotSentError:
+                # The transport guarantees no bytes were handed to the stream.
+                # Wait for a new status before the single retry, including if
+                # the transport reconnected in the meantime.
+                try:
+                    async with asyncio.timeout(STALE_AFTER):
+                        await self._await_status_where(
+                            lambda: (
+                                self._status_count > status_count
+                                and self.hold_state is not None
+                            )
+                        )
+                    await self._toggle_hold_once(on)
+                except (FrameNotSentError, TimeoutError) as err:
+                    raise HoldCommandError("The HOLD command could not be sent") from err
+
+    async def _toggle_hold_once(self, on: bool) -> None:
+        current = self.hold_state
+        if current is None:
+            raise HoldCommandError("The controller has no current HOLD or normal status")
+        if current == on:
+            return
+        if self._unconfirmed_hold_target is not None:
+            raise HoldCommandError(
+                "The previous HOLD command is unconfirmed. Check the spa panel"
+                " and complete the requested change there if needed."
+            )
+
+        generation = self._connection_generation
+        status_count = self._status_count
+        # A failed drain or missing status is ambiguous. Keep the requested
+        # state here until the controller reports it, even if this call ends.
+        self._unconfirmed_hold_target = on
+        try:
+            async with asyncio.timeout(TOGGLE_CONFIRM_TIMEOUT):
+                await self._transport.write(toggle(ToggleItem.HOLD))
+                await self._await_status_where(
+                    lambda: (
+                        self._connection_generation != generation
+                        or (self._status_count > status_count and self.hold_state is on)
+                    )
+                )
+        except FrameNotSentError:
+            self._unconfirmed_hold_target = None
+            raise
+        except (ConnectionError, TimeoutError) as err:
+            raise HoldCommandError(
+                "The controller did not confirm the HOLD change"
+            ) from err
+
+        if self._connection_generation != generation:
+            raise HoldCommandError("The connection changed before HOLD was confirmed")
+
     async def set_light(self, index: int, on: bool) -> None:
         await self._set_on_off(
             ToggleItem.light(index), on, lambda: self._state.is_light_on(index)
@@ -632,6 +716,9 @@ class SpaClient:
     # ── Internals ────────────────────────────────────────────────────────────
 
     def _start_tasks(self) -> None:
+        self._connection_generation += 1
+        self._last_status_at = 0.0
+        self._status_event.set()
         self._reader.reset()
         self._last_frame_at = time.monotonic()
         self._last_fault_request = time.monotonic()
@@ -740,13 +827,21 @@ class SpaClient:
 
         if isinstance(message, StatusUpdate):
             previous = self._state.status
+            had_hold_state = self.hold_state is not None
             self._state = self._state.with_status(message)
             self._last_status_at = time.monotonic()
             self._status_count += 1
+            hold_state = self.hold_state
+            if hold_state is self._unconfirmed_hold_target:
+                self._unconfirmed_hold_target = None
             self._status_event.set()
             self._check_configured()
             # Ignore the clock ticking so listeners are not woken every minute.
-            return previous is None or _significant_change(previous, message)
+            return (
+                had_hold_state != (hold_state is not None)
+                or previous is None
+                or _significant_change(previous, message)
+            )
         if isinstance(message, ControlConfiguration2):
             self._state = self._state.with_hardware(message)
             self._check_configured()
@@ -792,6 +887,7 @@ class SpaClient:
         """Watch the frame clock and rebuild the connection when it stops."""
         attempt = 0
         was_available = True
+        had_hold_state = self.hold_state is not None
 
         while not self._shutdown:
             await asyncio.sleep(MONITOR_INTERVAL)
@@ -802,8 +898,10 @@ class SpaClient:
 
             silent_for = time.monotonic() - self._last_frame_at
             available = self.available
-            if available != was_available:
+            has_hold_state = self.hold_state is not None
+            if available != was_available or has_hold_state != had_hold_state:
                 was_available = available
+                had_hold_state = has_hold_state
                 self._notify()
 
             if self._transport.connected and silent_for < RECONNECT_AFTER:

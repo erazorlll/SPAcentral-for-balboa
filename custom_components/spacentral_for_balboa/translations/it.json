@@ -188,6 +188,9 @@
       }
     },
     "switch": {
+      "hold_mode": {
+        "name": "Attesa"
+      },
       "aux_1": {
         "name": "Ausiliario 1"
       },

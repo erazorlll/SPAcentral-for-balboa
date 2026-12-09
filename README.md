@@ -60,7 +60,7 @@ Only for hardware the controller actually reports — a spa with three pumps get
 | `climate` | water and target temperature, heating action, heat mode, temperature range |
 | `fan` | pumps 1–6 and the blower, single- and two-speed |
 | `light` | lights 1–2 |
-| `switch` | auxiliary outputs, mister, second filter cycle |
+| `switch` | auxiliary outputs, mister, HOLD mode, second filter cycle |
 | `time` / `number` | filter cycle start times and durations |
 | `sensor` | water and target temperature, heat mode, temperature range, reminder, last fault |
 | `binary_sensor` | heating, circulation pump, filter cycles, priming, hold |
@@ -75,6 +75,17 @@ Assistant once an hour. The **Sync time now** button works independently of that
 for a one-time sync on demand, whether automatic sync is on or off.
 
 Diagnostics can be downloaded from the device page, with the address and MAC redacted.
+
+### HOLD mode
+
+The HOLD switch starts or ends the spa's maintenance mode. Its state follows
+the controller, including changes at the panel and the controller's automatic
+timeout. Ending HOLD lets the spa resume normal operation.
+
+The integration retries a HOLD command once only if the transport confirms that
+no bytes were sent. If the controller does not confirm a command that might have
+been sent, the switch waits for the requested state to be reported before
+sending another toggle. Check the panel and complete the change there if needed.
 
 ## Why
 

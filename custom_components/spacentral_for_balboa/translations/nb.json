@@ -188,6 +188,9 @@
       }
     },
     "switch": {
+      "hold_mode": {
+        "name": "Hold"
+      },
       "aux_1": {
         "name": "Ekstrautgang 1"
       },

@@ -13,8 +13,14 @@ from collections.abc import AsyncIterator
 from dataclasses import replace
 
 import pytest
-from balboa.client import TOGGLE_LIMIT, TOGGLE_LOST_AFTER_STATUSES, SpaClient
+from balboa.client import (
+    TOGGLE_LIMIT,
+    TOGGLE_LOST_AFTER_STATUSES,
+    HoldCommandError,
+    SpaClient,
+)
 from balboa.const import HeatMode, TemperatureRange, TemperatureUnit, ToggleItem
+from balboa.framing import build_frame
 from balboa.messages import (
     ControlConfiguration2,
     SetTemperatureMessage,
@@ -23,6 +29,7 @@ from balboa.messages import (
     parse_frame,
 )
 from balboa.state import SpaState
+from balboa.transport import FrameNotSentError
 
 from .test_client import FakeTransport
 
@@ -376,6 +383,193 @@ def _controller_follows_toggles(
             apply(item)
 
     client._send = send_and_apply  # type: ignore[method-assign]
+
+
+def _hold_frame(mode: int, flags: int = 0) -> bytes:
+    payload = bytes([mode, flags]) + STATUS_IDLE[7:-2]
+    return build_frame(STATUS_IDLE[2], STATUS_IDLE[3:5], payload)
+
+
+@pytest.mark.parametrize(
+    ("mode", "flags", "expected"),
+    [
+        (0x00, 0x00, False),
+        (0x00, 0x03, False),
+        (0x05, 0x00, True),
+        (0x01, 0x00, None),
+        (0x00, 0x01, None),
+        (0x00, 0x02, None),
+        (0x14, 0x00, None),
+        (0x17, 0x00, None),
+    ],
+)
+async def test_hold_state_decodes_controller_modes(
+    single_speed_state: SpaState, mode: int, flags: int, expected: bool | None
+) -> None:
+    client, transport = _client_with(single_speed_state)
+    assert client.hold_state is None
+    client._handle(_hold_frame(mode, flags))
+    assert client.hold_state is expected
+    assert client.state.status.hold is (expected is True)
+    if expected is None:
+        with pytest.raises(HoldCommandError, match="no current HOLD or normal status"):
+            await client.set_hold(True)
+        assert not transport.written
+
+
+async def test_hold_toggles_both_ways_only_when_state_differs(
+    single_speed_state: SpaState, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client, transport = _client_with(single_speed_state)
+    client._handle(_hold_frame(0x00))
+    write = transport.write
+
+    async def write_and_confirm(frame: bytes) -> None:
+        await write(frame)
+        assert parse_frame(frame).item is ToggleItem.HOLD
+        client._handle(_hold_frame(0x00 if client.hold_state else 0x05))
+
+    monkeypatch.setattr(transport, "write", write_and_confirm)
+    for desired in (True, True, False, False):
+        await client.set_hold(desired)
+        assert client.hold_state is desired
+    assert len(transport.written) == 2
+
+
+@pytest.mark.parametrize("already_reached", [False, True])
+async def test_hold_rechecks_status_and_retries_only_a_definitely_unsent_frame(
+    single_speed_state: SpaState,
+    monkeypatch: pytest.MonkeyPatch,
+    already_reached: bool,
+) -> None:
+    client, transport = _client_with(single_speed_state)
+    client._handle(_hold_frame(0x00))
+    write = transport.write
+    attempts = 0
+
+    async def reject_before_writing(frame: bytes) -> None:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            client._handle(_hold_frame(0x05 if already_reached else 0x00))
+            raise FrameNotSentError("stream rejected frame before write")
+        await write(frame)
+        client._handle(_hold_frame(0x05))
+
+    monkeypatch.setattr(transport, "write", reject_before_writing)
+    await client.set_hold(True)
+    assert attempts == (1 if already_reached else 2)
+    assert len(transport.written) == (0 if already_reached else 1)
+    assert client.hold_state is True
+
+
+@pytest.mark.parametrize("status_resumes", [False, True])
+async def test_hold_stops_when_a_rejected_frame_cannot_be_retried(
+    single_speed_state: SpaState, monkeypatch: pytest.MonkeyPatch, status_resumes: bool
+) -> None:
+    client, transport = _client_with(single_speed_state)
+    client._handle(_hold_frame(0x00))
+    attempts = 0
+
+    async def reject(frame: bytes) -> None:
+        nonlocal attempts
+        attempts += 1
+        if status_resumes:
+            client._handle(_hold_frame(0x00))
+        raise FrameNotSentError("stream rejected frame before write")
+
+    monkeypatch.setattr("balboa.client.STALE_AFTER", 0.02)
+    monkeypatch.setattr(transport, "write", reject)
+    with pytest.raises(HoldCommandError, match="could not be sent"):
+        await client.set_hold(True)
+    assert attempts == (2 if status_resumes else 1)
+    assert not transport.written
+
+
+@pytest.mark.parametrize("write_fails_after_handoff", [False, True])
+async def test_hold_does_not_retry_an_ambiguous_toggle(
+    single_speed_state: SpaState,
+    monkeypatch: pytest.MonkeyPatch,
+    write_fails_after_handoff: bool,
+) -> None:
+    client, transport = _client_with(single_speed_state)
+    client._handle(_hold_frame(0x05))
+    write = transport.write
+
+    async def write_without_confirmation(frame: bytes) -> None:
+        await write(frame)
+        for _ in range(TOGGLE_LOST_AFTER_STATUSES + 1):
+            client._handle(_hold_frame(0x05))
+        with pytest.raises(HoldCommandError, match="already in progress"):
+            await client.set_hold(False)
+        if write_fails_after_handoff:
+            raise ConnectionError("stream disconnected after write")
+
+    monkeypatch.setattr("balboa.client.TOGGLE_CONFIRM_TIMEOUT", 0.02)
+    monkeypatch.setattr(transport, "write", write_without_confirmation)
+    with pytest.raises(HoldCommandError, match="did not confirm"):
+        await client.set_hold(False)
+    with pytest.raises(HoldCommandError, match="previous HOLD command is unconfirmed"):
+        await client.set_hold(False)
+    assert client.hold_state is True
+    assert len(transport.written) == 1
+
+    # A late controller report resolves the uncertainty without a resend.
+    client._handle(_hold_frame(0x00))
+    await client.set_hold(False)
+    assert client.hold_state is False
+    assert len(transport.written) == 1
+
+
+async def test_hold_does_not_confirm_a_pending_command_from_a_new_connection(
+    single_speed_state: SpaState, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client, transport = _client_with(single_speed_state)
+    client._handle(_hold_frame(0x00))
+    write = transport.write
+
+    async def write_then_reconnect(frame: bytes) -> None:
+        await write(frame)
+        client._start_tasks()
+        client._handle(_hold_frame(0x05))
+
+    monkeypatch.setattr(transport, "write", write_then_reconnect)
+    try:
+        with pytest.raises(HoldCommandError, match="connection changed"):
+            await client.set_hold(True)
+        assert client.hold_state is True
+        assert len(transport.written) == 1
+    finally:
+        await client.disconnect()
+
+
+async def test_hold_requires_recent_status_even_if_the_link_is_available(
+    single_speed_state: SpaState,
+) -> None:
+    client, transport = _client_with(single_speed_state)
+    client._handle(_hold_frame(0x00))
+    client._last_frame_at = client._last_status_at
+    client._last_status_at -= 60
+    assert client.available
+    assert client.hold_state is None
+    with pytest.raises(HoldCommandError, match="no current HOLD or normal status"):
+        await client.set_hold(True)
+    assert not transport.written
+
+
+async def test_hold_rejects_status_from_before_reconnection(
+    single_speed_state: SpaState,
+) -> None:
+    client, transport = _client_with(single_speed_state)
+    client._handle(_hold_frame(0x00))
+    client._start_tasks()
+    try:
+        assert client.hold_state is None
+        with pytest.raises(HoldCommandError, match="no current HOLD or normal status"):
+            await client.set_hold(True)
+        assert not transport.written
+    finally:
+        await client.disconnect()
 
 
 async def test_set_light_retries_a_lost_toggle(single_speed_state: SpaState) -> None:
