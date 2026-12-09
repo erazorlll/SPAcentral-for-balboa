@@ -67,6 +67,12 @@ Only for hardware the controller actually reports — a spa with three pumps get
 | `event` | maintenance reminders |
 | `button` | sync the spa clock to Home Assistant's time right now |
 
+When the controller temporarily stops reporting a water temperature, such as when
+circulation stops, the water temperature sensor and climate entity show the last
+reading from the current integration session. The water temperature sensor exposes
+`temperature_stale: true` while showing that cached value. If the connection is lost,
+the entities become unavailable.
+
 ### Clock sync
 
 **Settings → Devices & Services → SPAcentral for Balboa Whirlpool → Configure** turns

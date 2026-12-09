@@ -6,9 +6,16 @@ to answer sensibly on an empty state rather than raise.
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 import pytest
-from balboa.const import MAX_AUX, MAX_LIGHTS, MAX_PUMPS
-from balboa.messages import ControlConfiguration, ControlConfiguration2, parse_frame
+from balboa.const import MAX_AUX, MAX_LIGHTS, MAX_PUMPS, TemperatureUnit
+from balboa.messages import (
+    ControlConfiguration,
+    ControlConfiguration2,
+    StatusUpdate,
+    parse_frame,
+)
 from balboa.state import SpaState, manual_hardware
 
 STATUS = bytes.fromhex(
@@ -92,6 +99,55 @@ def test_ready_needs_status_and_hardware(hardware: ControlConfiguration2) -> Non
     assert not SpaState(status=parse_frame(STATUS)).ready
     assert not SpaState(hardware=hardware).ready
     assert SpaState(status=parse_frame(STATUS), hardware=hardware).ready
+
+
+def test_water_temperature_is_cached_until_the_controller_reports_it_again() -> None:
+    status = parse_frame(STATUS)
+    assert isinstance(status, StatusUpdate)
+    missing = replace(status, current_temperature=None, circulation_pump=False)
+
+    state = SpaState().with_status(missing)
+    assert state.water_temperature is None
+    assert not state.water_temperature_stale
+
+    state = state.with_status(status).with_status(missing).with_status(missing)
+    assert state.status is missing
+    assert state.water_temperature == 33.5
+    assert state.water_temperature_stale
+
+    state = state.with_status(replace(missing, circulation_pump=True))
+    assert state.water_temperature == 33.5
+    assert state.water_temperature_stale
+
+    state = state.with_status(replace(status, current_temperature=34.0))
+    assert state.water_temperature == 34.0
+    assert not state.water_temperature_stale
+
+
+@pytest.mark.parametrize(
+    ("source_unit", "reading", "new_unit", "converted"),
+    [
+        (TemperatureUnit.CELSIUS, 33.5, TemperatureUnit.FAHRENHEIT, 92.3),
+        (TemperatureUnit.FAHRENHEIT, 92.0, TemperatureUnit.CELSIUS, 100 / 3),
+    ],
+)
+def test_cached_water_temperature_follows_unit_changes(
+    source_unit: TemperatureUnit,
+    reading: float,
+    new_unit: TemperatureUnit,
+    converted: float,
+) -> None:
+    status = parse_frame(STATUS)
+    assert isinstance(status, StatusUpdate)
+    fresh = replace(status, current_temperature=reading, temperature_unit=source_unit)
+    missing = replace(status, current_temperature=None, temperature_unit=new_unit)
+
+    state = SpaState(status=fresh).with_status(missing)
+    assert state.water_temperature == pytest.approx(converted)
+    assert state.water_temperature_stale
+
+    state = state.with_status(replace(missing, temperature_unit=source_unit))
+    assert state.water_temperature == reading
 
 
 def test_model_falls_back_when_unknown() -> None:
