@@ -509,8 +509,11 @@ async def test_hold_does_not_retry_an_ambiguous_toggle(
     monkeypatch.setattr(transport, "write", write_without_confirmation)
     with pytest.raises(HoldCommandError, match="did not confirm"):
         await client.set_hold(False)
-    with pytest.raises(HoldCommandError, match="previous HOLD command is unconfirmed"):
-        await client.set_hold(False)
+    for desired in (False, True):
+        with pytest.raises(
+            HoldCommandError, match="previous HOLD command is unconfirmed"
+        ):
+            await client.set_hold(desired)
     assert client.hold_state is True
     assert len(transport.written) == 1
 

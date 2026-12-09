@@ -549,13 +549,13 @@ class SpaClient:
         current = self.hold_state
         if current is None:
             raise HoldCommandError("The controller has no current HOLD or normal status")
-        if current == on:
-            return
         if self._unconfirmed_hold_target is not None:
             raise HoldCommandError(
                 "The previous HOLD command is unconfirmed. Check the spa panel"
                 " and complete the requested change there if needed."
             )
+        if current == on:
+            return
 
         generation = self._connection_generation
         status_count = self._status_count
