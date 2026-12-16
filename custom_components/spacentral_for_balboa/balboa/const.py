@@ -166,6 +166,19 @@ class Notification(IntEnum):
     PH = 0x0A
 
 
+class WaterTemperatureStatus(StrEnum):
+    """Where the water temperature shown right now comes from.
+
+    Not part of the protocol: derived by `WaterTemperatureTracker` from how
+    long ago the controller last reported a reading.
+    """
+
+    MEASURED = "measured"
+    CACHED = "cached"
+    EXPIRED = "expired"
+    SENSOR_FAULT = "sensor_fault"
+
+
 #: Celsius is transmitted in half degrees; Fahrenheit in whole ones.
 CELSIUS_DIVISOR = 2.0
 

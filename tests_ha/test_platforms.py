@@ -7,6 +7,7 @@ the entities are built from the hardware description an actual controller sent.
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable
 from pathlib import Path
 from unittest.mock import patch
 
@@ -25,15 +26,25 @@ from homeassistant.const import (
     STATE_OFF,
     STATE_ON,
     STATE_UNAVAILABLE,
+    STATE_UNKNOWN,
     Platform,
 )
-from homeassistant.core import Event, EventStateChangedData, HomeAssistant, callback
+from homeassistant.core import (
+    Event,
+    EventStateChangedData,
+    HomeAssistant,
+    State,
+    callback,
+)
 from homeassistant.data_entry_flow import FlowResultType
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.event import async_track_state_change_event
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
+from custom_components.spacentral_for_balboa.balboa import (
+    water_temperature as water_module,
+)
 from custom_components.spacentral_for_balboa.balboa.framing import (
     FrameReader,
     build_frame,
@@ -283,49 +294,100 @@ async def test_sensors_follow_the_capture(hass: HomeAssistant, spa) -> None:
     assert hass.states.get("sensor.whirlpool_spa_clock").state == "14:05"
 
 
-async def test_water_temperature_survives_missing_readings_but_not_disconnect(
-    hass: HomeAssistant, spa
+def _without_reading(frame: bytes) -> bytes:
+    """`frame` with no water temperature and the circulation pump stopped."""
+    payload = bytearray(frame[5:-2])
+    payload[2] = 0xFF
+    payload[13] &= ~0x02
+    return build_frame(frame[2], frame[3:5], bytes(payload))
+
+
+async def _until(
+    hass: HomeAssistant, entity_id: str, wanted: Callable[[State], bool]
 ) -> None:
+    """Wait for the first state of `entity_id` that satisfies `wanted`."""
+    reached = asyncio.Event()
+
+    @callback
+    def on_change(event: Event[EventStateChangedData]) -> None:
+        new_state = event.data["new_state"]
+        if new_state is not None and wanted(new_state):
+            reached.set()
+
+    unsubscribe = async_track_state_change_event(hass, entity_id, on_change)
+    try:
+        await asyncio.wait_for(reached.wait(), timeout=3)
+    finally:
+        unsubscribe()
+
+
+async def test_water_temperature_survives_missing_readings_but_not_disconnect(
+    hass: HomeAssistant, spa, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(water_module, "STALE_GRACE", 0.0)
     _, transport = spa
     sensor_id = "sensor.whirlpool_water_temperature"
     climate_id = "climate.whirlpool"
     original = _frames("ew11_idle", StatusUpdate)[0]
-    payload = bytearray(original[5:-2])
-    payload[2] = 0xFF
-    payload[13] &= ~0x02  # Circulation stopped.
-    missing = build_frame(original[2], original[3:5], bytes(payload))
+    missing = _without_reading(original)
 
-    assert hass.states.get(sensor_id).attributes["temperature_stale"] is False
+    attributes = hass.states.get(sensor_id).attributes
+    assert attributes["temperature_status"] == "measured"
+    assert attributes["temperature_stale"] is False
+    assert attributes["last_temperature"] is None
+    assert attributes["last_measured_at"] is None
+
     transport.feed(missing)
     await hass.async_block_till_done()
-    assert hass.states.get(sensor_id).state == "33.5"
-    assert hass.states.get(sensor_id).attributes["temperature_stale"] is True
+    state = hass.states.get(sensor_id)
+    assert state.state == "33.5"
+    assert state.attributes["temperature_status"] == "cached"
+    assert state.attributes["temperature_stale"] is True
+    assert state.attributes["last_temperature"] == 33.5
+    assert state.attributes["last_measured_at"] is not None
     assert hass.states.get(climate_id).attributes["current_temperature"] == 33.5
     assert hass.states.get("binary_sensor.whirlpool_circulation_pump").state == STATE_OFF
 
     transport.feed(original)  # A fresh reading can have the same value.
     await hass.async_block_till_done()
     assert hass.states.get(sensor_id).state == "33.5"
+    assert hass.states.get(sensor_id).attributes["temperature_status"] == "measured"
     assert hass.states.get(sensor_id).attributes["temperature_stale"] is False
 
     transport.feed(missing)
     await hass.async_block_till_done()
-    unavailable = asyncio.Event()
-
-    @callback
-    def on_sensor_state_change(event: Event[EventStateChangedData]) -> None:
-        new_state = event.data["new_state"]
-        if new_state is not None and new_state.state == STATE_UNAVAILABLE:
-            unavailable.set()
-
-    unsubscribe = async_track_state_change_event(hass, sensor_id, on_sensor_state_change)
-    try:
-        transport.feed(b"")  # EOF while displaying a cached value.
-        await asyncio.wait_for(unavailable.wait(), timeout=3)
-    finally:
-        unsubscribe()
+    transport.feed(b"")  # EOF while displaying a cached value.
+    await _until(hass, sensor_id, lambda state: state.state == STATE_UNAVAILABLE)
     assert hass.states.get(sensor_id).state == STATE_UNAVAILABLE
     assert hass.states.get(climate_id).state == STATE_UNAVAILABLE
+
+
+async def test_water_temperature_expires_but_keeps_the_last_reading(
+    hass: HomeAssistant, spa, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Unknown, not unavailable: Home Assistant drops every attribute of an
+    unavailable entity, and the attributes are what say how old the last
+    reading is and what it was."""
+    monkeypatch.setattr(water_module, "STALE_GRACE", 0.0)
+    from custom_components.spacentral_for_balboa.balboa import client as client_module
+
+    monkeypatch.setattr(water_module, "MAX_READING_AGE", 0.3)
+    monkeypatch.setattr(client_module, "MONITOR_INTERVAL", 0.05)
+    _, transport = spa
+    sensor_id = "sensor.whirlpool_water_temperature"
+    original = _frames("ew11_idle", StatusUpdate)[0]
+
+    transport.feed(original)
+    transport.feed(_without_reading(original))
+    # No further frames: only the watchdog can notice the time limit.
+    await _until(hass, sensor_id, lambda state: state.state == STATE_UNKNOWN)
+
+    state = hass.states.get(sensor_id)
+    assert state.attributes["temperature_status"] == "expired"
+    assert state.attributes["temperature_stale"] is True
+    assert state.attributes["last_temperature"] == 33.5
+    assert state.attributes["last_measured_at"] is not None
+    assert hass.states.get("climate.whirlpool").attributes["current_temperature"] is None
 
 
 async def test_unload_leaves_nothing_behind(hass: HomeAssistant, spa) -> None:
@@ -459,6 +521,9 @@ async def test_diagnostics_hide_the_address(hass: HomeAssistant, spa) -> None:
     assert data["spa"]["has_mac"] is False
     assert data["entry"]["identity_key_is_entry_id"] is True
     assert data["connection"]["crc_errors"] == 0
+    assert data["spa"]["water_temperature"]["status"] == "measured"
+    assert data["spa"]["water_temperature"]["value"] == 33.5
+    assert data["spa"]["water_temperature"]["seconds_since_reading"] is not None
 
 
 async def test_filter_cycle_entities_exist_without_the_frame(

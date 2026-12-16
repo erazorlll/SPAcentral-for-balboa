@@ -110,7 +110,27 @@
     },
     "sensor": {
       "water_temperature": {
-        "name": "Water temperature"
+        "name": "Water temperature",
+        "state_attributes": {
+          "temperature_status": {
+            "name": "Temperature status",
+            "state": {
+              "measured": "Measured",
+              "cached": "Last reading",
+              "expired": "Outdated",
+              "sensor_fault": "Sensor fault"
+            }
+          },
+          "temperature_stale": {
+            "name": "Not current"
+          },
+          "last_temperature": {
+            "name": "Last temperature"
+          },
+          "last_measured_at": {
+            "name": "Last measured"
+          }
+        }
       },
       "target_temperature": {
         "name": "Target temperature"

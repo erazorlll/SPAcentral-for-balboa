@@ -110,7 +110,27 @@
     },
     "sensor": {
       "water_temperature": {
-        "name": "Wassertemperatur"
+        "name": "Wassertemperatur",
+        "state_attributes": {
+          "temperature_status": {
+            "name": "Temperaturstatus",
+            "state": {
+              "measured": "Gemessen",
+              "cached": "Letzter Messwert",
+              "expired": "Veraltet",
+              "sensor_fault": "Fühlerfehler"
+            }
+          },
+          "temperature_stale": {
+            "name": "Nicht aktuell"
+          },
+          "last_temperature": {
+            "name": "Letzte Temperatur"
+          },
+          "last_measured_at": {
+            "name": "Zuletzt gemessen"
+          }
+        }
       },
       "target_temperature": {
         "name": "Solltemperatur"

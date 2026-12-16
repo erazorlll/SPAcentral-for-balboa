@@ -7,6 +7,7 @@ import contextlib
 import logging
 import time
 from collections.abc import Callable
+from datetime import UTC, datetime
 from random import uniform
 
 from .const import (
@@ -39,6 +40,7 @@ from .messages import (
 )
 from .state import SpaState
 from .transport import Transport
+from .water_temperature import WaterTemperature, WaterTemperatureTracker
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -135,6 +137,7 @@ class SpaClient:
         self._filter_cycles_event = asyncio.Event()
         self._last_fault_request: float = 0.0
         self.unknown_messages = 0
+        self._water = WaterTemperatureTracker()
 
         self._pending_target_temperature: float | None = None
         self._target_write_generation = 0
@@ -192,6 +195,11 @@ class SpaClient:
         a second press that sends a second toggle and cancels the first.
         """
         return self._pending_on_off.get(item)
+
+    @property
+    def water_temperature_age(self) -> float | None:
+        """Seconds since the controller last reported a water temperature."""
+        return self._water.reading_age(time.monotonic())
 
     @property
     def frames_read(self) -> int:
@@ -632,6 +640,7 @@ class SpaClient:
     # ── Internals ────────────────────────────────────────────────────────────
 
     def _start_tasks(self) -> None:
+        self._water.connection_restarted()
         self._reader.reset()
         self._last_frame_at = time.monotonic()
         self._last_fault_request = time.monotonic()
@@ -740,13 +749,20 @@ class SpaClient:
 
         if isinstance(message, StatusUpdate):
             previous = self._state.status
+            now = time.monotonic()
             self._state = self._state.with_status(message)
-            self._last_status_at = time.monotonic()
+            self._last_status_at = now
             self._status_count += 1
+            self._water.observe(message, now, datetime.now(UTC))
+            water_changed = self._refresh_water_temperature(now)
             self._status_event.set()
             self._check_configured()
             # Ignore the clock ticking so listeners are not woken every minute.
-            return previous is None or _significant_change(previous, message)
+            return (
+                previous is None
+                or water_changed
+                or _significant_change(previous, message)
+            )
         if isinstance(message, ControlConfiguration2):
             self._state = self._state.with_hardware(message)
             self._check_configured()
@@ -777,6 +793,14 @@ class SpaClient:
             self.unknown_messages += 1
         return False
 
+    def _refresh_water_temperature(self, now: float) -> bool:
+        """Re-decide the water temperature shown. True if it changed."""
+        water: WaterTemperature | None = self._water.evaluate(self._state.status, now)
+        if water == self._state.water_temperature:
+            return False
+        self._state = self._state.with_water_temperature(water)
+        return True
+
     def _check_configured(self) -> None:
         if not self._configured.is_set() and self._state.ready:
             self._configured.set()
@@ -800,9 +824,13 @@ class SpaClient:
             if self._shutdown:
                 return  # type: ignore[unreachable]
 
-            silent_for = time.monotonic() - self._last_frame_at
+            now = time.monotonic()
+            silent_for = now - self._last_frame_at
             available = self.available
-            if available != was_available:
+            # The water temperature's time limits run out while the frames
+            # stay the same, so nothing in `_handle` would notice them.
+            water_changed = self._refresh_water_temperature(now)
+            if available != was_available or water_changed:
                 was_available = available
                 self._notify()
 
@@ -842,7 +870,12 @@ class SpaClient:
 
 
 def _significant_change(old: StatusUpdate, new: StatusUpdate) -> bool:
-    """Whether two status frames differ in anything other than the clock."""
+    """Whether two status frames differ in anything other than the clock.
+
+    The water temperature is left out: what is shown for it is decided by
+    `WaterTemperatureTracker`, so a frame without a reading only wakes the
+    listeners when that decision changes.
+    """
     return (
         old.pumps != new.pumps
         or old.lights != new.lights
@@ -854,7 +887,6 @@ def _significant_change(old: StatusUpdate, new: StatusUpdate) -> bool:
         or old.heat_mode != new.heat_mode
         or old.temperature_range != new.temperature_range
         or old.temperature_unit != new.temperature_unit
-        or old.current_temperature != new.current_temperature
         or old.target_temperature != new.target_temperature
         or old.filter_cycle_running != new.filter_cycle_running
         or old.notification != new.notification

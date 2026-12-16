@@ -67,11 +67,46 @@ Only for hardware the controller actually reports — a spa with three pumps get
 | `event` | maintenance reminders |
 | `button` | sync the spa clock to Home Assistant's time right now |
 
-When the controller temporarily stops reporting a water temperature, such as when
-circulation stops, the water temperature sensor and climate entity show the last
-reading from the current integration session. The water temperature sensor exposes
-`temperature_stale: true` while showing that cached value. If the connection is lost,
-the entities become unavailable.
+### Water temperature between readings
+
+A spa that only circulates on demand reports no water temperature while its pumps are
+off. In Ready mode it runs the pump every 30 minutes to measure again; in Rest mode and
+during HOLD it does not measure at all until the next filter cycle.
+
+To avoid gaps, the water temperature sensor and the climate entity keep showing the last
+reading for up to **35 minutes**. Within that time the water cools by a few tenths of a
+degree at most. After that the value is no longer shown, in every heat mode: a reading
+kept for hours would show a temperature the water no longer has.
+
+| `temperature_status` | State of the sensor | Meaning |
+|---|---|---|
+| `measured` | current reading | the controller is reporting a temperature |
+| `cached` | last reading | no reading for a few seconds, the last one is at most 35 minutes old |
+| `expired` | unknown | the last reading is older than 35 minutes |
+| `sensor_fault` | unknown | water is flowing past the sensor, but no reading arrives |
+
+While the status is not `measured`, the sensor also carries `temperature_stale: true`,
+`last_temperature` (in the spa's unit) and `last_measured_at`. They stay available while
+the state is unknown. Only a lost connection makes the entities unavailable.
+
+The last reading lives in memory: after a Home Assistant restart or a reload of the
+integration, which also happens when its options change, the value is unknown until the
+spa measures again. In Rest mode, a pump started for a minute or two (the panel's Jets
+button, or `fan.turn_on` on pump 1) gets a fresh reading.
+
+A card that shows the age of an outdated value:
+
+```yaml
+type: markdown
+content: >-
+  {% set s = 'sensor.whirlpool_water_temperature' %}
+  {% if state_attr(s, 'temperature_stale') %}
+  Last measured {{ state_attr(s, 'last_temperature') }} °
+  at {{ as_local(as_datetime(state_attr(s, 'last_measured_at'))).strftime('%H:%M') }}
+  {% else %}
+  {{ states(s) }} °
+  {% endif %}
+```
 
 ### Clock sync
 

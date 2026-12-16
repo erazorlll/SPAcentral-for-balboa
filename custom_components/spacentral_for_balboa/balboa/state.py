@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 
-from .const import FAULT_AGE_UNKNOWN, MAX_AUX, MAX_LIGHTS, MAX_PUMPS, TemperatureUnit
+from .const import FAULT_AGE_UNKNOWN, MAX_AUX, MAX_LIGHTS, MAX_PUMPS
 from .messages import (
     ControlConfiguration,
     ControlConfiguration2,
@@ -12,6 +12,7 @@ from .messages import (
     FilterCycles,
     StatusUpdate,
 )
+from .water_temperature import WaterTemperature
 
 __all__ = ["SpaState", "manual_hardware"]
 
@@ -63,7 +64,10 @@ class SpaState:
     filter_cycles: FilterCycles | None = None
     fault_log: tuple[FaultLogEntry, ...] = ()
     mac_address: str | None = None
-    _cached_water_temperature: tuple[float, TemperatureUnit] | None = None
+    #: What to show for the water temperature. Decided by the client, which
+    #: knows how long ago the last reading came; None before the first one.
+    #: `status.current_temperature` stays the raw value of the latest frame.
+    water_temperature: WaterTemperature | None = None
 
     @property
     def ready(self) -> bool:
@@ -129,25 +133,6 @@ class SpaState:
 
     # ── Current values ───────────────────────────────────────────────────────
 
-    @property
-    def water_temperature(self) -> float | None:
-        """Return the latest reading in the unit reported by the controller."""
-        if self.status is None:
-            return None
-        if self._cached_water_temperature is None:
-            return self.status.current_temperature
-
-        value, unit = self._cached_water_temperature
-        if unit is self.status.temperature_unit:
-            return value
-        if unit is TemperatureUnit.CELSIUS:
-            return value * 9 / 5 + 32
-        return (value - 32) * 5 / 9
-
-    @property
-    def water_temperature_stale(self) -> bool:
-        return self._cached_water_temperature is not None
-
     def pump_state(self, index: int) -> int:
         """Current pump speed, 0 when off.
 
@@ -175,15 +160,10 @@ class SpaState:
     # ── Updating ─────────────────────────────────────────────────────────────
 
     def with_status(self, status: StatusUpdate) -> SpaState:
-        cached_temperature = self._cached_water_temperature
-        if status.current_temperature is not None:
-            cached_temperature = None
-        elif self.status is not None and self.status.current_temperature is not None:
-            cached_temperature = (
-                self.status.current_temperature,
-                self.status.temperature_unit,
-            )
-        return replace(self, status=status, _cached_water_temperature=cached_temperature)
+        return replace(self, status=status)
+
+    def with_water_temperature(self, water: WaterTemperature | None) -> SpaState:
+        return replace(self, water_temperature=water)
 
     def with_control_configuration(self, config: ControlConfiguration) -> SpaState:
         return replace(self, control_configuration=config)
