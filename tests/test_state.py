@@ -6,10 +6,19 @@ to answer sensibly on an empty state rather than raise.
 
 from __future__ import annotations
 
+from dataclasses import replace
+from datetime import UTC, datetime
+
 import pytest
-from balboa.const import MAX_AUX, MAX_LIGHTS, MAX_PUMPS
-from balboa.messages import ControlConfiguration, ControlConfiguration2, parse_frame
+from balboa.const import MAX_AUX, MAX_LIGHTS, MAX_PUMPS, WaterTemperatureStatus
+from balboa.messages import (
+    ControlConfiguration,
+    ControlConfiguration2,
+    StatusUpdate,
+    parse_frame,
+)
 from balboa.state import SpaState, manual_hardware
+from balboa.water_temperature import WaterTemperature
 
 STATUS = bytes.fromhex(
     "7e20ffaf130000430e0b000003060b0c000002000000000000420000001e0000467e"
@@ -92,6 +101,29 @@ def test_ready_needs_status_and_hardware(hardware: ControlConfiguration2) -> Non
     assert not SpaState(status=parse_frame(STATUS)).ready
     assert not SpaState(hardware=hardware).ready
     assert SpaState(status=parse_frame(STATUS), hardware=hardware).ready
+
+
+def test_water_temperature_is_set_alongside_the_raw_status() -> None:
+    """The shown value is decided by the client; the raw frame stays as sent."""
+    status = parse_frame(STATUS)
+    assert isinstance(status, StatusUpdate)
+    missing = replace(status, current_temperature=None)
+    shown = WaterTemperature(
+        33.5,
+        WaterTemperatureStatus.CACHED,
+        33.5,
+        datetime(2026, 12, 16, 14, 3, tzinfo=UTC),
+    )
+
+    state = SpaState().with_status(missing)
+    assert state.water_temperature is None
+
+    state = state.with_water_temperature(shown)
+    assert state.water_temperature is shown
+    assert state.status is missing
+    assert state.status.current_temperature is None
+    assert shown.stale
+    assert not WaterTemperature(33.5, WaterTemperatureStatus.MEASURED).stale
 
 
 def test_model_falls_back_when_unknown() -> None:

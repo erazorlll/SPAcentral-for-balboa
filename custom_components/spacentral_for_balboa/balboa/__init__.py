@@ -16,6 +16,7 @@ from .const import (
     TemperatureRange,
     TemperatureUnit,
     ToggleItem,
+    WaterTemperatureStatus,
 )
 from .discovery import BALBOA_OUI, DiscoveredSpa, async_discover
 from .framing import FrameReader, build_frame, checksum
@@ -38,6 +39,7 @@ from .transport import (
     TcpTransport,
     Transport,
 )
+from .water_temperature import WaterTemperature
 
 __all__ = [
     "BALBOA_OUI",
@@ -68,6 +70,8 @@ __all__ = [
     "ToggleItem",
     "Transport",
     "UnknownMessage",
+    "WaterTemperature",
+    "WaterTemperatureStatus",
     "async_discover",
     "build_frame",
     "checksum",

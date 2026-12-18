@@ -27,7 +27,11 @@ def _render(state: SpaState, available: bool) -> str:
         return "waiting for data ..."
 
     unit = "C" if status.temperature_unit.value == "celsius" else "F"
-    current = f"{status.current_temperature:g}" if status.current_temperature else "--"
+    water = state.water_temperature
+    temperature = water.value if water else status.current_temperature
+    current = f"{temperature:g}" if temperature is not None else "--"
+    if water and water.stale:
+        current += f" ({water.status.value})"
     lines = [
         f"  {state.model}  (software {state.software_version or '?'})",
         f"  water {current} °{unit}   target {status.target_temperature:g} °{unit}"

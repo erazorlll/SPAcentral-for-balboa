@@ -12,6 +12,7 @@ from .messages import (
     FilterCycles,
     StatusUpdate,
 )
+from .water_temperature import WaterTemperature
 
 __all__ = ["SpaState", "manual_hardware"]
 
@@ -63,6 +64,10 @@ class SpaState:
     filter_cycles: FilterCycles | None = None
     fault_log: tuple[FaultLogEntry, ...] = ()
     mac_address: str | None = None
+    #: What to show for the water temperature. Decided by the client, which
+    #: knows how long ago the last reading came; None before the first one.
+    #: `status.current_temperature` stays the raw value of the latest frame.
+    water_temperature: WaterTemperature | None = None
 
     @property
     def ready(self) -> bool:
@@ -156,6 +161,9 @@ class SpaState:
 
     def with_status(self, status: StatusUpdate) -> SpaState:
         return replace(self, status=status)
+
+    def with_water_temperature(self, water: WaterTemperature | None) -> SpaState:
+        return replace(self, water_temperature=water)
 
     def with_control_configuration(self, config: ControlConfiguration) -> SpaState:
         return replace(self, control_configuration=config)

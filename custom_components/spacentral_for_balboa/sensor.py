@@ -27,6 +27,23 @@ class BalboaSensorDescription(SensorEntityDescription):
 
     value: Callable[[SpaState], float | str | None]
     exists: Callable[[SpaState], bool] = lambda _state: True
+    attributes: Callable[[SpaState], dict[str, Any]] | None = None
+
+
+def _water_temperature_attributes(state: SpaState) -> dict[str, Any]:
+    """Why the shown value is what it is, and what the last reading was.
+
+    The last reading stays here even while the state is unknown, so the user
+    still sees how old it is and what it said. Kept as attributes rather than
+    a second sensor: one entity for one physical value.
+    """
+    water = state.water_temperature
+    return {
+        "temperature_status": water.status.value if water else None,
+        "temperature_stale": water.stale if water else False,
+        "last_temperature": water.last_value if water else None,
+        "last_measured_at": water.last_measured_at if water else None,
+    }
 
 
 def _temperature_unit(state: SpaState) -> str:
@@ -40,7 +57,10 @@ SENSORS: tuple[BalboaSensorDescription, ...] = (
         key="water_temperature",
         device_class=SensorDeviceClass.TEMPERATURE,
         state_class=SensorStateClass.MEASUREMENT,
-        value=lambda state: state.status.current_temperature if state.status else None,
+        value=lambda state: (
+            state.water_temperature.value if state.water_temperature else None
+        ),
+        attributes=_water_temperature_attributes,
     ),
     BalboaSensorDescription(
         key="target_temperature",
@@ -122,6 +142,12 @@ class BalboaSensor(BalboaEntity, SensorEntity):
     @property
     def native_value(self) -> float | str | None:
         return self.entity_description.value(self.spa)
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any] | None:
+        if (attributes := self.entity_description.attributes) is None:
+            return None
+        return attributes(self.spa)
 
 
 class BalboaLastFault(BalboaEntity, SensorEntity):

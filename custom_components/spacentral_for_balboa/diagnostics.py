@@ -50,6 +50,22 @@ async def async_get_config_entry_diagnostics(
         record["name"] = fault.name
         fault_log.append(record)
 
+    # Not derivable from the status frame: whether a missing reading is being
+    # bridged, and since when. The usual question once someone reports it.
+    water = state.water_temperature
+    age = client.water_temperature_age
+    water_temperature = {
+        "status": water.status.value if water else None,
+        "value": water.value if water else None,
+        "last_value": water.last_value if water else None,
+        "last_measured_at": (
+            water.last_measured_at.isoformat()
+            if water and water.last_measured_at
+            else None
+        ),
+        "seconds_since_reading": round(age, 1) if age is not None else None,
+    }
+
     return {
         "entry": {
             "data": async_redact_data(dict(entry.data), TO_REDACT),
@@ -70,6 +86,7 @@ async def async_get_config_entry_diagnostics(
             "hardware": hardware,
             "filter_cycles": cycles,
             "status": status,
+            "water_temperature": water_temperature,
             "fault_log": fault_log,
             "latest_fault": state.latest_fault.name if state.latest_fault else None,
         },
