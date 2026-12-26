@@ -108,7 +108,8 @@
           "none": "Aucun",
           "filter": "Nettoyer le filtre",
           "sanitizer": "Vérifier le désinfectant",
-          "ph": "Vérifier le pH"
+          "ph": "Vérifier le pH",
+          "other": "Autre message"
         }
       },
       "last_fault": {
@@ -225,7 +226,8 @@
             "state": {
               "filter": "Nettoyer le filtre",
               "sanitizer": "Vérifier le désinfectant",
-              "ph": "Vérifier le pH"
+              "ph": "Vérifier le pH",
+              "other": "Autre message"
             }
           }
         }

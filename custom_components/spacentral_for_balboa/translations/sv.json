@@ -108,7 +108,8 @@
           "none": "Ingen",
           "filter": "Rengör filtret",
           "sanitizer": "Kontrollera desinfektionsmedlet",
-          "ph": "Kontrollera pH"
+          "ph": "Kontrollera pH",
+          "other": "Annat meddelande"
         }
       },
       "last_fault": {
@@ -225,7 +226,8 @@
             "state": {
               "filter": "Rengör filtret",
               "sanitizer": "Kontrollera desinfektionsmedlet",
-              "ph": "Kontrollera pH"
+              "ph": "Kontrollera pH",
+              "other": "Annat meddelande"
             }
           }
         }

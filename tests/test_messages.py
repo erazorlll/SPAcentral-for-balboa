@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import pytest
-from balboa.const import HeatMode, TemperatureUnit, ToggleItem
-from balboa.framing import checksum
+from balboa.const import HeatMode, Notification, TemperatureUnit, ToggleItem
+from balboa.framing import build_frame, checksum
 from balboa.messages import (
     SetTemperatureMessage,
     StatusUpdate,
@@ -45,6 +45,33 @@ def test_status_with_running_pump() -> None:
     assert isinstance(status, StatusUpdate)
     # A single-speed pump reports 2, not 1 -- confirmed on real hardware.
     assert status.pumps[0] == 2
+
+
+@pytest.mark.parametrize(
+    ("flag", "code", "expected", "expected_code"),
+    [
+        (0x00, 0x00, Notification.NONE, 0x00),
+        (0x03, 0x00, Notification.NONE, 0x00),
+        (0x03, 0x04, Notification.FILTER, 0x04),
+        (0x03, 0x09, Notification.SANITIZER, 0x09),
+        (0x03, 0x0A, Notification.PH, 0x0A),
+        # An unlisted code used to read as "no reminder".
+        (0x03, 0x1E, Notification.OTHER, 0x1E),
+        (0x03, 0xFF, Notification.OTHER, 0xFF),
+        # Without the flag, byte 6 means something else.
+        (0x00, 0x04, Notification.NONE, 0x00),
+    ],
+)
+def test_status_reminder(
+    flag: int, code: int, expected: Notification, expected_code: int
+) -> None:
+    payload = bytearray(STATUS_IDLE[5:-2])
+    payload[1] = flag
+    payload[6] = code
+    status = parse_frame(build_frame(0xFF, STATUS_IDLE[3:5], bytes(payload)))
+    assert isinstance(status, StatusUpdate)
+    assert status.notification is expected
+    assert status.notification_code == expected_code
 
 
 def test_truncated_status_is_not_fatal() -> None:

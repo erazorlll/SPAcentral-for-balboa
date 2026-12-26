@@ -108,7 +108,8 @@
           "none": "无",
           "filter": "清洁过滤器",
           "sanitizer": "检查消毒剂",
-          "ph": "检查 pH 值"
+          "ph": "检查 pH 值",
+          "other": "其他消息"
         }
       },
       "last_fault": {
@@ -225,7 +226,8 @@
             "state": {
               "filter": "清洁过滤器",
               "sanitizer": "检查消毒剂",
-              "ph": "检查 pH 值"
+              "ph": "检查 pH 值",
+              "other": "其他消息"
             }
           }
         }

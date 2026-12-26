@@ -108,7 +108,8 @@
           "none": "Ingen",
           "filter": "Rengjør filteret",
           "sanitizer": "Sjekk desinfeksjonsmiddelet",
-          "ph": "Sjekk pH"
+          "ph": "Sjekk pH",
+          "other": "Annen melding"
         }
       },
       "last_fault": {
@@ -225,7 +226,8 @@
             "state": {
               "filter": "Rengjør filteret",
               "sanitizer": "Sjekk desinfeksjonsmiddelet",
-              "ph": "Sjekk pH"
+              "ph": "Sjekk pH",
+              "other": "Annen melding"
             }
           }
         }

@@ -14,6 +14,7 @@ from .const import (
     MAX_FAULT_LOG_ENTRIES,
     MAX_PUMPS,
     HeatMode,
+    Notification,
     TemperatureRange,
     TemperatureUnit,
     ToggleItem,
@@ -138,6 +139,8 @@ class SpaClient:
 
         self._pending_target_temperature: float | None = None
         self._target_write_generation = 0
+
+        self._notification_lock = asyncio.Lock()
 
         # On/off toggles (lights, aux, mister): see `_set_on_off`.
         self._on_off_locks: dict[ToggleItem, asyncio.Lock] = {}
@@ -583,6 +586,66 @@ class SpaClient:
             if not superseded():
                 self._pending_on_off.pop(item, None)
                 self._notify()
+
+    async def clear_notification(self) -> None:
+        """Acknowledge the reminder showing right now, like on the panel.
+
+        This tells the controller the maintenance was done: it restarts the
+        reminder's interval. With no reminder standing nothing is sent.
+
+        Clears exactly one reminder. The controller may show the next one as
+        soon as the first is gone, so success is "no longer this reminder"
+        rather than "no reminder": retrying until none is left would
+        acknowledge maintenance nobody has read about. For the same reason a
+        toggle is resent only once it is known to be lost (see `_set_on_off`),
+        and a second press while the first is in flight does not carry over
+        to the next reminder.
+
+        Raises ValueError for a message this library cannot name. It might be
+        a fault rather than maintenance, which belongs in front of someone
+        standing at the panel.
+        """
+        reminder = self._notification
+        if reminder is Notification.NONE:
+            return
+        if reminder is Notification.OTHER:
+            raise ValueError("cannot clear a message with an unknown code")
+
+        def cleared() -> bool:
+            return self._notification is not reminder
+
+        # Status frames counted when the last toggle went out.
+        sent_at: int | None = None
+
+        def toggle_lost() -> bool:
+            return (
+                sent_at is not None
+                and self._status_count - sent_at >= TOGGLE_LOST_AFTER_STATUSES
+            )
+
+        async with self._notification_lock:
+            for _ in range(TOGGLE_LIMIT):
+                if cleared():
+                    return
+                if sent_at is None or toggle_lost():
+                    sent_at = self._status_count
+                    await self._send(toggle(ToggleItem.CLEAR_NOTIFICATION))
+                with contextlib.suppress(TimeoutError):
+                    await asyncio.wait_for(
+                        self._await_status_where(lambda: cleared() or toggle_lost()),
+                        TOGGLE_CONFIRM_TIMEOUT,
+                    )
+            if not cleared():
+                _LOGGER.warning(
+                    "%s: %s reminder was not cleared",
+                    self.description,
+                    reminder.name.lower(),
+                )
+
+    @property
+    def _notification(self) -> Notification:
+        status = self._state.status
+        return status.notification if status else Notification.NONE
 
     async def set_blower(self, speed: int) -> None:
         """Drive the blower to `speed`, toggling as needed."""

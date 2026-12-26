@@ -77,7 +77,7 @@ SENSORS: tuple[BalboaSensorDescription, ...] = (
     BalboaSensorDescription(
         key="notification",
         device_class=SensorDeviceClass.ENUM,
-        options=["none", "filter", "sanitizer", "ph"],
+        options=["none", "filter", "sanitizer", "ph", "other"],
         value=lambda state: (
             state.status.notification.name.lower() if state.status else None
         ),

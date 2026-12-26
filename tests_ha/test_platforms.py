@@ -28,11 +28,15 @@ from homeassistant.const import (
 )
 from homeassistant.core import HomeAssistant
 from homeassistant.data_entry_flow import FlowResultType
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
-from custom_components.spacentral_for_balboa.balboa.framing import FrameReader
+from custom_components.spacentral_for_balboa.balboa.framing import (
+    FrameReader,
+    build_frame,
+)
 from custom_components.spacentral_for_balboa.balboa.messages import (
     ControlConfiguration,
     ControlConfiguration2,
@@ -389,6 +393,61 @@ async def test_reminder_event_entity_exists(hass: HomeAssistant, spa) -> None:
     state = hass.states.get("event.whirlpool_reminder")
     assert state is not None
     assert "filter" in state.attributes["event_types"]
+
+
+def _with_reminder(frame: bytes, code: int) -> bytes:
+    """The same status frame, with the reminder `code` standing."""
+    payload = bytearray(frame[5:-2])
+    payload[1] = 0x03 if code else 0x00
+    payload[6] = code
+    return build_frame(frame[2], frame[3:5], bytes(payload))
+
+
+async def _press_clear_reminder(hass: HomeAssistant) -> None:
+    await hass.services.async_call(
+        Platform.BUTTON,
+        "press",
+        {ATTR_ENTITY_ID: "button.whirlpool_clear_reminder"},
+        blocking=True,
+    )
+
+
+async def test_clear_reminder_button(hass: HomeAssistant, spa) -> None:
+    """Without a reminder it does nothing; with one it sends a single toggle."""
+    _, transport = spa
+    idle = _frames("ew11_idle", StatusUpdate)[0]
+    clear = "bf1103"
+
+    await _press_clear_reminder(hass)
+    assert not any(f[3:6].hex() == clear for f in transport.written)
+
+    transport._queue.put_nowait(_with_reminder(idle, 0x04))
+    await asyncio.sleep(0.05)
+    assert hass.states.get("sensor.whirlpool_reminder").state == "filter"
+
+    press = hass.async_create_task(_press_clear_reminder(hass))
+    await asyncio.sleep(0.05)
+    # The spa moves on to the next reminder, which must be left standing.
+    transport._queue.put_nowait(_with_reminder(idle, 0x0A))
+    await press
+    assert sum(f[3:6].hex() == clear for f in transport.written) == 1
+    assert hass.states.get("sensor.whirlpool_reminder").state == "ph"
+
+
+async def test_unknown_message_is_shown_but_not_cleared(hass: HomeAssistant, spa) -> None:
+    _, transport = spa
+    idle = _frames("ew11_idle", StatusUpdate)[0]
+    transport._queue.put_nowait(_with_reminder(idle, 0x1E))
+    await asyncio.sleep(0.05)
+
+    assert hass.states.get("sensor.whirlpool_reminder").state == "other"
+    event = hass.states.get("event.whirlpool_reminder")
+    assert event.attributes["event_type"] == "other"
+
+    with pytest.raises(HomeAssistantError) as raised:
+        await _press_clear_reminder(hass)
+    assert raised.value.translation_key == "unknown_reminder"
+    assert not any(f[3:6].hex() == "bf1103" for f in transport.written)
 
 
 async def test_diagnostics_hide_the_address(hass: HomeAssistant, spa) -> None:

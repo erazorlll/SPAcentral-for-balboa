@@ -108,7 +108,8 @@
           "none": "Geen",
           "filter": "Filter reinigen",
           "sanitizer": "Ontsmettingsmiddel controleren",
-          "ph": "pH controleren"
+          "ph": "pH controleren",
+          "other": "Andere melding"
         }
       },
       "last_fault": {
@@ -225,7 +226,8 @@
             "state": {
               "filter": "Filter reinigen",
               "sanitizer": "Ontsmettingsmiddel controleren",
-              "ph": "pH controleren"
+              "ph": "pH controleren",
+              "other": "Andere melding"
             }
           }
         }
