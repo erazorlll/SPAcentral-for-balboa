@@ -280,6 +280,9 @@ class StatusUpdate(Message):
     minute: int
     current_temperature: float | None
     target_temperature: float | None
+    #: The reminder code as sent, 0 when there is none. Tells apart what
+    #: `Notification.OTHER` lumps together.
+    notification_code: int = 0
 
 
 # ── Parsing ───────────────────────────────────────────────────────────────────
@@ -312,12 +315,12 @@ def _parse_status(channel: int, raw: bytes, data: bytes) -> Message:
     except ValueError:
         heat_mode = HeatMode.READY
 
-    notification = Notification.NONE
-    if data[1] == 0x03:
-        try:
-            notification = Notification(data[6])
-        except ValueError:
-            notification = Notification.NONE
+    notification_code = data[6] if data[1] == 0x03 else 0
+    try:
+        notification = Notification(notification_code)
+    except ValueError:
+        # Not NONE: the panel is showing something, we just cannot name it.
+        notification = Notification.OTHER
 
     return StatusUpdate(
         channel=channel,
@@ -326,6 +329,7 @@ def _parse_status(channel: int, raw: bytes, data: bytes) -> Message:
         priming=data[1] == 0x01,
         heat_mode=heat_mode,
         notification=notification,
+        notification_code=notification_code,
         temperature_unit=unit,
         twenty_four_hour_time=bool(data[9] & 0x02),
         filter_cycle_running=(bool(data[9] & 0x04), bool(data[9] & 0x08)),

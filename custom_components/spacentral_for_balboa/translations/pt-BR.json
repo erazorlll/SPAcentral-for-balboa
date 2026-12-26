@@ -80,6 +80,11 @@
     }
   },
   "entity": {
+    "button": {
+      "clear_reminder": {
+        "name": "Confirmar lembrete"
+      }
+    },
     "sensor": {
       "water_temperature": {
         "name": "Temperatura da água"
@@ -108,7 +113,8 @@
           "none": "Nenhum",
           "filter": "Limpar o filtro",
           "sanitizer": "Verificar o sanitizante",
-          "ph": "Verificar o pH"
+          "ph": "Verificar o pH",
+          "other": "Outra mensagem"
         }
       },
       "last_fault": {
@@ -225,7 +231,8 @@
             "state": {
               "filter": "Limpar o filtro",
               "sanitizer": "Verificar o sanitizante",
-              "ph": "Verificar o pH"
+              "ph": "Verificar o pH",
+              "other": "Outra mensagem"
             }
           }
         }

@@ -102,10 +102,21 @@
       }
     }
   },
+  "exceptions": {
+    "reminder_not_cleared": {
+      "message": "Der Whirlpool hat das Quittieren der Erinnerung nicht bestätigt. Bitte am Bedienfeld prüfen."
+    },
+    "unknown_reminder": {
+      "message": "Der Whirlpool zeigt eine Meldung, die diese Integration nicht kennt. Bitte am Bedienfeld prüfen."
+    }
+  },
   "entity": {
     "button": {
       "sync_clock": {
         "name": "Uhr jetzt synchronisieren"
+      },
+      "clear_reminder": {
+        "name": "Erinnerung quittieren"
       }
     },
     "sensor": {
@@ -159,7 +170,8 @@
           "none": "Keine",
           "filter": "Filter reinigen",
           "sanitizer": "Desinfektion prüfen",
-          "ph": "pH-Wert prüfen"
+          "ph": "pH-Wert prüfen",
+          "other": "Andere Meldung"
         }
       },
       "last_fault": {
@@ -276,7 +288,8 @@
             "state": {
               "filter": "Filter reinigen",
               "sanitizer": "Desinfektion prüfen",
-              "ph": "pH-Wert prüfen"
+              "ph": "pH-Wert prüfen",
+              "other": "Andere Meldung"
             }
           }
         }

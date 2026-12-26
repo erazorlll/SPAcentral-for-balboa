@@ -102,10 +102,21 @@
       }
     }
   },
+  "exceptions": {
+    "reminder_not_cleared": {
+      "message": "The spa did not confirm that the reminder was cleared. Please check the control panel."
+    },
+    "unknown_reminder": {
+      "message": "The spa is showing a message this integration does not know. Please check it on the control panel."
+    }
+  },
   "entity": {
     "button": {
       "sync_clock": {
         "name": "Sync time now"
+      },
+      "clear_reminder": {
+        "name": "Clear reminder"
       }
     },
     "sensor": {
@@ -159,7 +170,8 @@
           "none": "None",
           "filter": "Clean the filter",
           "sanitizer": "Check the sanitizer",
-          "ph": "Check the pH"
+          "ph": "Check the pH",
+          "other": "Other message"
         }
       },
       "last_fault": {
@@ -276,7 +288,8 @@
             "state": {
               "filter": "Clean the filter",
               "sanitizer": "Check the sanitizer",
-              "ph": "Check the pH"
+              "ph": "Check the pH",
+              "other": "Other message"
             }
           }
         }

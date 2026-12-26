@@ -65,7 +65,7 @@ Only for hardware the controller actually reports — a spa with three pumps get
 | `sensor` | water and target temperature, heat mode, temperature range, reminder, last fault |
 | `binary_sensor` | heating, circulation pump, filter cycles, priming, hold |
 | `event` | maintenance reminders |
-| `button` | sync the spa clock to Home Assistant's time right now |
+| `button` | sync the spa clock to Home Assistant's time right now, clear the current reminder |
 
 ### Water temperature between readings
 
@@ -116,6 +116,21 @@ content: >-
 automatic clock sync on or off — when enabled, the spa's clock is pushed from Home
 Assistant once an hour. The **Sync time now** button works independently of that setting,
 for a one-time sync on demand, whether automatic sync is on or off.
+
+### Maintenance reminders
+
+The **Reminder** sensor shows what the spa is asking for: clean the filter, check the
+sanitizer or check the pH. The **Clear reminder** button acknowledges it, as you would on
+the control panel. In an automation, use the `button.press` action.
+
+- Clearing means "maintenance done": the spa restarts the interval for that reminder.
+- One press clears one reminder. If another one is waiting, the spa shows it next and it
+  needs its own press. A press within two seconds of the last clear is ignored as a
+  double press. Without a reminder the button does nothing.
+- If the spa does not confirm, the action fails with an error, so an automation notices.
+- A message this integration does not know shows as **Other message**. It could be a fault,
+  so it can only be cleared on the control panel. Its code is in the diagnostics download
+  as `notification_code` -- please report it so it can be added.
 
 Diagnostics can be downloaded from the device page, with the address and MAC redacted.
 
@@ -175,7 +190,7 @@ deliberately deferred until someone with that hardware can test it.
 - Any number of spas side by side
 - `climate`, `fan` (pumps and blower), `light`, `switch`, `sensor`, `binary_sensor`,
   `time` and `number` for the filter cycles, `event` for reminders, `button` for a
-  one-time clock sync
+  one-time clock sync and for clearing reminders
 - Diagnostics download with the address redacted
 - Only creates entities the spa actually reports
 - Diagnostics download, translations for English, German, French, Spanish, Italian,

@@ -164,6 +164,9 @@ class Notification(IntEnum):
     FILTER = 0x04
     SANITIZER = 0x09
     PH = 0x0A
+    #: Not a protocol value: a message is standing whose code is not listed
+    #: here. The code itself is in `StatusUpdate.notification_code`.
+    OTHER = -1
 
 
 class WaterTemperatureStatus(StrEnum):
