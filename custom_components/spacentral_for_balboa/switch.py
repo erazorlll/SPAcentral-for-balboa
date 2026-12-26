@@ -1,4 +1,4 @@
-"""Auxiliary outputs, the mister, HOLD and filter control.
+"""Auxiliary outputs, the mister, HOLD and the second filter cycle.
 
 Pumps and the blower are fans, not switches -- see fan.py.
 """
@@ -15,7 +15,8 @@ from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from . import SpaConfigEntry
-from .balboa import MAX_AUX, HoldCommandError, ToggleItem
+from .balboa import MAX_AUX, ToggleItem
+from .const import DOMAIN
 from .entity import BalboaEntity
 
 
@@ -35,33 +36,6 @@ async def async_setup_entry(
     entities.append(BalboaFilterCycle2(entry))
     entities.append(BalboaHold(entry))
     async_add_entities(entities)
-
-
-class BalboaHold(BalboaEntity, SwitchEntity):
-    """The controller-confirmed HOLD mode."""
-
-    def __init__(self, entry: SpaConfigEntry) -> None:
-        super().__init__(entry, "hold_mode")
-
-    @property
-    def available(self) -> bool:
-        return self._client.hold_state is not None
-
-    @property
-    def is_on(self) -> bool | None:
-        return self._client.hold_state
-
-    async def _set(self, on: bool) -> None:
-        try:
-            await self._client.set_hold(on)
-        except HoldCommandError as err:
-            raise HomeAssistantError(str(err)) from err
-
-    async def async_turn_on(self, **kwargs: Any) -> None:
-        await self._set(True)
-
-    async def async_turn_off(self, **kwargs: Any) -> None:
-        await self._set(False)
 
 
 class BalboaAux(BalboaEntity, SwitchEntity):
@@ -105,6 +79,40 @@ class BalboaMister(BalboaEntity, SwitchEntity):
 
     async def async_turn_off(self, **kwargs: Any) -> None:
         await self._client.set_mister(False)
+
+
+class BalboaHold(BalboaEntity, SwitchEntity):
+    """HOLD: stops the pumps for maintenance, such as changing the filter."""
+
+    def __init__(self, entry: SpaConfigEntry) -> None:
+        super().__init__(entry, "hold_mode")
+
+    @property
+    def available(self) -> bool:
+        status = self.spa.status
+        return super().available and status is not None and status.hold_switchable
+
+    @property
+    def is_on(self) -> bool:
+        """The requested state while a switch is in flight; see `BalboaLight.is_on`."""
+        pending = self._client.pending_on(ToggleItem.HOLD)
+        if pending is not None:
+            return pending
+        return bool(self.spa.status and self.spa.status.hold)
+
+    async def _set(self, on: bool) -> None:
+        try:
+            await self._client.set_hold(on)
+        except ValueError as err:
+            raise HomeAssistantError(
+                translation_domain=DOMAIN, translation_key="hold_not_switchable"
+            ) from err
+
+    async def async_turn_on(self, **kwargs: Any) -> None:
+        await self._set(True)
+
+    async def async_turn_off(self, **kwargs: Any) -> None:
+        await self._set(False)
 
 
 class BalboaFilterCycle2(BalboaEntity, SwitchEntity):

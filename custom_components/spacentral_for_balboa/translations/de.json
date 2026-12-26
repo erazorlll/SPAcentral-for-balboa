@@ -102,6 +102,11 @@
       }
     }
   },
+  "exceptions": {
+    "hold_not_switchable": {
+      "message": "Der Wartungsmodus lässt sich gerade nicht schalten. Der Whirlpool startet, ist im Testmodus oder hat seinen Zustand länger nicht gemeldet."
+    }
+  },
   "entity": {
     "button": {
       "sync_clock": {

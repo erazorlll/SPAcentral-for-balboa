@@ -102,6 +102,11 @@
       }
     }
   },
+  "exceptions": {
+    "hold_not_switchable": {
+      "message": "HOLD cannot be switched right now. The spa is starting up, in a test mode, or has not reported its state recently."
+    }
+  },
   "entity": {
     "button": {
       "sync_clock": {

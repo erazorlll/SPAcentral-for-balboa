@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pytest
 from balboa.const import HeatMode, TemperatureUnit, ToggleItem
-from balboa.framing import checksum
+from balboa.framing import build_frame, checksum
 from balboa.messages import (
     SetTemperatureMessage,
     StatusUpdate,
@@ -45,6 +45,28 @@ def test_status_with_running_pump() -> None:
     assert isinstance(status, StatusUpdate)
     # A single-speed pump reports 2, not 1 -- confirmed on real hardware.
     assert status.pumps[0] == 2
+
+
+@pytest.mark.parametrize(
+    ("mode", "flags", "hold", "switchable"),
+    [
+        (0x00, 0x00, False, True),
+        (0x00, 0x03, False, True),  # a reminder is standing
+        (0x00, 0x01, False, False),  # priming
+        (0x05, 0x00, True, True),
+        # Codes sharing bits with 0x05: these used to read as HOLD.
+        (0x01, 0x00, False, False),
+        (0x14, 0x00, False, True),
+        (0x17, 0x00, False, False),
+    ],
+)
+def test_status_mode(mode: int, flags: int, hold: bool, switchable: bool) -> None:
+    payload = bytes([mode, flags]) + STATUS_IDLE[7:-2]
+    status = parse_frame(build_frame(0xFF, STATUS_IDLE[3:5], payload))
+    assert isinstance(status, StatusUpdate)
+    assert status.mode == mode
+    assert status.hold is hold
+    assert status.hold_switchable is switchable
 
 
 def test_truncated_status_is_not_fatal() -> None:

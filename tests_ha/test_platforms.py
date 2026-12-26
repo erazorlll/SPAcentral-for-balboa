@@ -24,6 +24,7 @@ from homeassistant.const import (
     CONF_PORT,
     STATE_OFF,
     STATE_ON,
+    STATE_UNAVAILABLE,
     Platform,
 )
 from homeassistant.core import HomeAssistant
@@ -284,7 +285,7 @@ async def test_hold_switch_toggles_and_tracks_the_controller(
     async def write_and_confirm(frame: bytes) -> None:
         await write(frame)
         if frame[3:7] == command:
-            active = hass.states.get(switch_id).state == STATE_ON
+            active = hass.states.get(sensor_id).state == STATE_ON  # confirmed state
             transport._queue.put_nowait(normal if active else hold)
 
     assert hass.states.get(switch_id).state == STATE_OFF
@@ -308,6 +309,14 @@ async def test_hold_switch_toggles_and_tracks_the_controller(
         assert hass.states.get(switch_id).state == expected
 
     assert sum(frame[3:7] == command for frame in transport.written) == 2
+
+    # Test mode: neither on nor off can be requested.
+    transport._queue.put_nowait(
+        build_frame(normal[2], normal[3:5], b"\x17" + normal[6:-2])
+    )
+    await hass.async_block_till_done()
+    assert hass.states.get(switch_id).state == STATE_UNAVAILABLE
+    assert hass.states.get(sensor_id).state == STATE_OFF
 
 
 async def test_sensors_follow_the_capture(hass: HomeAssistant, spa) -> None:

@@ -8,11 +8,7 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 
-__all__ = ["FrameNotSentError", "Transport"]
-
-
-class FrameNotSentError(ConnectionError):
-    """The frame was rejected before any bytes were handed to the stream."""
+__all__ = ["Transport"]
 
 
 class Transport(ABC):
@@ -34,10 +30,7 @@ class Transport(ABC):
 
     @abstractmethod
     async def write(self, data: bytes) -> None:
-        """Send bytes, raising `ConnectionError` on failure.
-
-        Use `FrameNotSentError` only if no bytes were handed to the stream.
-        """
+        """Send bytes. Raises `ConnectionError` if the link is gone."""
 
     @abstractmethod
     async def close(self) -> None:

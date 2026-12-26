@@ -4,7 +4,7 @@ Deliberately free of any Home Assistant import: it is testable against recorded
 byte streams on its own and could be published separately unchanged.
 """
 
-from .client import HoldCommandError, SpaClient
+from .client import SpaClient
 from .const import (
     FAULT_CODES,
     MAX_AUX,
@@ -54,7 +54,6 @@ __all__ = [
     "FilterCycles",
     "FrameReader",
     "HeatMode",
-    "HoldCommandError",
     "Message",
     "MessageType",
     "ModuleConfiguration",

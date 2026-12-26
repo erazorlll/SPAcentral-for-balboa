@@ -78,14 +78,15 @@ Diagnostics can be downloaded from the device page, with the address and MAC red
 
 ### HOLD mode
 
-The HOLD switch starts or ends the spa's maintenance mode. Its state follows
-the controller, including changes at the panel and the controller's automatic
-timeout. Ending HOLD lets the spa resume normal operation.
+The **Hold mode** switch starts or ends the spa's maintenance mode, which stops the pumps
+so that you can change the filter, for example. The switch also follows changes made on the
+control panel and the controller ending HOLD on its own after a while.
 
-The integration retries a HOLD command once only if the transport confirms that
-no bytes were sent. If the controller does not confirm a command that might have
-been sent, the switch waits for the requested state to be reported before
-sending another toggle. Check the panel and complete the change there if needed.
+- A command lost on the bus is repeated, but only once the spa has clearly reported that
+  nothing changed.
+- The switch is unavailable while the spa is starting up, priming or in a test mode.
+- **Do not rely on it for electrical safety.** Before working on the equipment, switch off
+  the power.
 
 ## Why
 
