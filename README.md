@@ -83,16 +83,18 @@ kept for hours would show a temperature the water no longer has.
 | `measured` | current reading | the controller is reporting a temperature |
 | `cached` | last reading | no reading for a few seconds, the last one is at most 35 minutes old |
 | `expired` | unknown | the last reading is older than 35 minutes |
-| `sensor_fault` | unknown | water is flowing past the sensor, but no reading arrives |
+| `sensor_fault` | unknown | water has been flowing past the sensor for three minutes, but no reading arrives |
 
 While the status is not `measured`, the sensor also carries `temperature_stale: true`,
 `last_temperature` (in the spa's unit) and `last_measured_at`. They stay available while
-the state is unknown. Only a lost connection makes the entities unavailable.
+the state is unknown. Only a lost connection makes the entities unavailable. Until the
+first reading after a start, the attributes are empty.
 
 The last reading lives in memory: after a Home Assistant restart or a reload of the
 integration, which also happens when its options change, the value is unknown until the
-spa measures again. In Rest mode, a pump started for a minute or two (the panel's Jets
-button, or `fan.turn_on` on pump 1) gets a fresh reading.
+spa measures again. In Rest mode, running pump 1 for a few minutes (the panel's Jets
+button, or `fan.turn_on`) usually gets a fresh reading, provided that pump also feeds the
+heater loop.
 
 A card that shows the age of an outdated value:
 
@@ -100,7 +102,7 @@ A card that shows the age of an outdated value:
 type: markdown
 content: >-
   {% set s = 'sensor.whirlpool_water_temperature' %}
-  {% if state_attr(s, 'temperature_stale') %}
+  {% if state_attr(s, 'last_measured_at') %}
   Last measured {{ state_attr(s, 'last_temperature') }} °
   at {{ as_local(as_datetime(state_attr(s, 'last_measured_at'))).strftime('%H:%M') }}
   {% else %}

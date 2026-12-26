@@ -50,6 +50,7 @@ def _status(
     pumps: tuple[int, ...] = (0, 0, 0, 0, 0, 0),
     unit: TemperatureUnit = TemperatureUnit.CELSIUS,
     heat_mode: HeatMode = HeatMode.READY,
+    priming: bool = False,
 ) -> StatusUpdate:
     frame = _frames_of("ew11_idle", (StatusUpdate,), 1)[0]
     status = parse_frame(frame)
@@ -61,19 +62,26 @@ def _status(
         pumps=pumps,
         temperature_unit=unit,
         heat_mode=heat_mode,
+        priming=priming,
     )
 
 
 class Spa:
     """A tracker plus the frame it last saw, driven by explicit seconds."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, has_circulation_pump: bool | None = True) -> None:
         self.tracker = WaterTemperatureTracker()
+        self.has_circulation_pump = has_circulation_pump
         self.status: StatusUpdate | None = None
 
     def frame(self, at: float, status: StatusUpdate) -> Spa:
         self.status = status
-        self.tracker.observe(status, at, START + timedelta(seconds=at))
+        self.tracker.observe(
+            status,
+            at,
+            START + timedelta(seconds=at),
+            has_circulation_pump=self.has_circulation_pump,
+        )
         return self
 
     def frames(self, start: float, end: float, status: StatusUpdate) -> Spa:
@@ -91,9 +99,15 @@ class Spa:
 
 
 def test_nothing_is_shown_before_the_first_reading() -> None:
-    spa = Spa().frame(0, _status(None, circulation=True))
-    assert spa.tracker.evaluate(spa.status, 0) is None
-    assert spa.tracker.evaluate(spa.status, FLOW_SETTLE + 1) is None
+    spa = Spa().frames(0, FLOW_SETTLE, _status(None, circulation=True))
+    assert spa.tracker.evaluate(spa.status, FLOW_SETTLE) is None
+
+
+def test_a_sensor_dead_from_the_start_is_a_sensor_fault() -> None:
+    end = FLOW_SETTLE + 1
+    shown = Spa().frames(0, end, _status(None, circulation=True)).shown(end)
+    assert shown == WaterTemperature(None, SENSOR_FAULT)
+    assert shown.stale
 
 
 def test_a_reading_is_shown_as_measured() -> None:
@@ -153,15 +167,37 @@ def test_a_new_reading_makes_the_value_current_again() -> None:
     assert shown.status is MEASURED
 
 
-def test_a_starting_pump_gets_time_to_deliver_a_reading() -> None:
-    """The next poll must not flash a sensor fault before the reading comes."""
-    spa = Spa().frame(0, _status(33.5)).frame(1, _status(None))
-    poll = 1800.0
-    spa.frames(poll, poll + FLOW_SETTLE, _status(None, circulation=True))
-    assert spa.shown(poll + FLOW_SETTLE).status is CACHED
+def test_a_ready_mode_poll_never_shows_a_fault() -> None:
+    """Flow with readings, half an hour of rest, then the pump starts and the
+    reading follows only after a while: every second of it is fine."""
+    spa = Spa().frames(0, 300, _status(33.5, circulation=True))
+    resting = _status(None)
+    starting = _status(None, circulation=True)
+    for at in range(301, 2100):
+        spa.frame(at, resting)
+        assert spa.shown(at).value == 33.5
+    for at in range(2100, 2100 + int(FLOW_SETTLE) + 1):
+        spa.frame(at, starting)
+        assert spa.shown(at).status is CACHED
 
-    spa.frame(poll + 70, _status(33.0, circulation=True))
-    assert spa.shown(poll + 70).status is MEASURED
+    spa.frame(2100 + FLOW_SETTLE + 1, _status(33.0, circulation=True))
+    assert spa.shown(2100 + FLOW_SETTLE + 1).status is MEASURED
+
+
+def test_a_held_reading_at_pump_start_does_not_cut_the_settling_short() -> None:
+    spa = Spa().frame(0, _status(33.5)).frame(10, _status(33.5, circulation=True))
+    spa.frames(11, 10 + FLOW_SETTLE, _status(None, circulation=True))
+    assert spa.shown(10 + FLOW_SETTLE).status is CACHED
+
+
+def test_priming_is_not_flow() -> None:
+    """After a power cycle the pump runs for minutes without a reading."""
+    spa = Spa().frame(0, _status(33.5))
+    spa.frames(60, 400, _status(None, circulation=True, priming=True))
+    assert spa.shown(400).status is CACHED
+    # The settling time starts only when priming ends.
+    spa.frames(401, 401 + FLOW_SETTLE, _status(None, circulation=True))
+    assert spa.shown(401 + FLOW_SETTLE).status is CACHED
 
 
 def test_flow_without_any_reading_is_a_sensor_fault() -> None:
@@ -173,8 +209,13 @@ def test_flow_without_any_reading_is_a_sensor_fault() -> None:
     assert shown.last_value == 33.5
 
 
+def _reading_until(last: float) -> Spa:
+    """Settled flow with readings up to `last`."""
+    return Spa().frames(last - FLOW_SETTLE - 10, last, _status(33.5, circulation=True))
+
+
 def test_readings_stopping_during_flow_are_a_sensor_fault() -> None:
-    spa = Spa().frame(0, _status(33.5, circulation=True))
+    spa = _reading_until(0)
     spa.frames(1, SENSOR_FAULT_AFTER, _status(None, circulation=True))
     assert spa.shown(SENSOR_FAULT_AFTER).status is CACHED
     spa.frame(SENSOR_FAULT_AFTER + 1, _status(None, circulation=True))
@@ -183,7 +224,7 @@ def test_readings_stopping_during_flow_are_a_sensor_fault() -> None:
 
 def test_a_sensor_fault_lasts_until_the_next_reading() -> None:
     """The value from before the failure is not shown again once flow stops."""
-    spa = Spa().frame(0, _status(33.5, circulation=True))
+    spa = _reading_until(0)
     spa.frames(1, SENSOR_FAULT_AFTER + 1, _status(None, circulation=True))
     assert spa.shown(SENSOR_FAULT_AFTER + 1).status is SENSOR_FAULT
 
@@ -194,42 +235,47 @@ def test_a_sensor_fault_lasts_until_the_next_reading() -> None:
     assert spa.shown(60).status is MEASURED
 
 
-def test_pump_1_counts_as_flow_on_a_spa_without_circulation_pump() -> None:
+@pytest.mark.parametrize(
+    ("has_circulation_pump", "expected"),
+    # None: no hardware descriptor, so pump 1 may well bypass the heater.
+    [(False, SENSOR_FAULT), (True, CACHED), (None, CACHED)],
+)
+def test_pump_1_only_counts_as_flow_without_a_circulation_pump(
+    has_circulation_pump: bool | None, expected: WaterTemperatureStatus
+) -> None:
     end = 10 + FLOW_SETTLE + 1
-    spa = Spa().frame(0, _status(33.5))
+    spa = Spa(has_circulation_pump=has_circulation_pump).frame(0, _status(33.5))
     spa.frames(10, end, _status(None, pumps=(2, 0, 0, 0, 0, 0)))
-    assert spa.shown(end).status is SENSOR_FAULT
+    assert spa.shown(end).status is expected
+
+
+def test_a_circulation_pump_seen_running_overrides_the_descriptor() -> None:
+    end = 10 + FLOW_SETTLE + 1
+    spa = Spa(has_circulation_pump=False).frame(0, _status(33.5, circulation=True))
+    spa.frames(10, end, _status(None, pumps=(2, 0, 0, 0, 0, 0)))
+    assert spa.shown(end).status is CACHED
 
 
 def test_jet_pumps_do_not_count_as_flow() -> None:
     """They usually bypass the heater loop, where the sensors sit."""
     end = 10 + FLOW_SETTLE + 1
-    spa = Spa().frame(0, _status(33.5))
+    spa = Spa(has_circulation_pump=False).frame(0, _status(33.5))
     spa.frames(10, end, _status(None, pumps=(0, 2, 2, 0, 0, 0)))
     assert spa.shown(end).status is CACHED
 
 
-def test_flow_from_before_a_reconnect_is_forgotten() -> None:
-    """Otherwise the outage would count as flow without readings."""
-    spa = Spa().frame(0, _status(33.5, circulation=True))
-    spa.tracker.connection_restarted()
-    spa.frame(60, _status(None, circulation=True))
+def test_a_gap_without_frames_is_not_flow() -> None:
+    """The controller may have restarted, whether or not the link dropped."""
+    spa = _reading_until(0)
+    assert spa.shown(18).status is CACHED  # the watchdog evaluates meanwhile
     assert spa.shown(60).status is CACHED
 
-
-def test_an_outage_during_flow_is_not_a_sensor_fault() -> None:
-    """The watchdog keeps evaluating while no frames arrive at all."""
-    spa = Spa().frame(0, _status(33.5, circulation=True))
-    assert spa.shown(SENSOR_FAULT_AFTER + 60).status is CACHED
-
-    spa.tracker.connection_restarted()
-    spa.frame(SENSOR_FAULT_AFTER + 61, _status(None))
-    assert spa.shown(SENSOR_FAULT_AFTER + 61).status is CACHED
+    spa.frames(60, 60 + FLOW_SETTLE, _status(None, circulation=True))
+    assert spa.shown(60 + FLOW_SETTLE).status is CACHED
 
 
-def test_the_age_keeps_counting_across_a_reconnect() -> None:
+def test_the_age_keeps_counting_across_an_outage() -> None:
     spa = Spa().frame(0, _status(33.5))
-    spa.tracker.connection_restarted()
     spa.frame(MAX_READING_AGE + 1, _status(None))
     assert spa.shown(MAX_READING_AGE + 1).status is EXPIRED
 
@@ -303,6 +349,7 @@ async def test_the_client_expires_the_value_without_new_frames(
         water = client.state.water_temperature
         assert water is not None
         assert water.status is CACHED
+        before = calls
         assert water.value == 33.5
         assert client.state.status.current_temperature is None  # raw stays raw
 
@@ -312,7 +359,7 @@ async def test_the_client_expires_the_value_without_new_frames(
         assert water.status is EXPIRED
         assert water.value is None
         assert water.last_value == 33.5
-        assert calls >= 2
+        assert calls == before + 1, "the watchdog tells the entities, once"
         assert client.water_temperature_age is not None
     finally:
         await client.disconnect()
@@ -342,3 +389,56 @@ async def test_repeated_frames_without_reading_do_not_notify(
         assert calls == 0
     finally:
         await client.disconnect()
+
+
+async def test_a_changed_reading_notifies_once(
+    handshake_frames: list[bytes],
+) -> None:
+    client, transport = await _connected_client(handshake_frames)
+    status_frame = _frames_of("ew11_idle", (StatusUpdate,), 1)[0]
+
+    def with_temperature(raw: int) -> bytes:
+        payload = bytearray(status_frame[5:-2])
+        payload[2] = raw
+        return build_frame(status_frame[2], status_frame[3:5], bytes(payload))
+
+    calls = 0
+
+    def listener() -> None:
+        nonlocal calls
+        calls += 1
+
+    client.subscribe(listener)
+    try:
+        transport.push(with_temperature(68))
+        await asyncio.sleep(0.02)
+        assert client.state.water_temperature == WaterTemperature(34.0, MEASURED)
+        assert calls == 1
+
+        # A single dropped reading is nobody's business.
+        transport.push(with_temperature(0xFF))
+        await asyncio.sleep(0.02)
+        transport.push(with_temperature(68))
+        await asyncio.sleep(0.02)
+        assert calls == 1
+    finally:
+        await client.disconnect()
+
+
+@pytest.mark.parametrize("reported", [True, False])
+async def test_the_client_passes_on_whether_a_circulation_pump_is_fitted(
+    handshake_frames: list[bytes], monkeypatch: pytest.MonkeyPatch, reported: bool
+) -> None:
+    seen: list[bool | None] = []
+    observe = WaterTemperatureTracker.observe
+
+    def spy(self, *args, has_circulation_pump=None) -> None:  # type: ignore[no-untyped-def]
+        seen.append(has_circulation_pump)
+        observe(self, *args, has_circulation_pump=has_circulation_pump)
+
+    monkeypatch.setattr(WaterTemperatureTracker, "observe", spy)
+    monkeypatch.setattr(client_module, "CONFIGURATION_TIMEOUT", 0.05)
+    frames = handshake_frames if reported else handshake_frames[-1:]
+    client, _ = await _connected_client(frames)
+    await client.disconnect()
+    assert seen[-1] is (True if reported else None)

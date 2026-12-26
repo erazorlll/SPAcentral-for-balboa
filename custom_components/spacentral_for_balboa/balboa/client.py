@@ -640,7 +640,6 @@ class SpaClient:
     # ── Internals ────────────────────────────────────────────────────────────
 
     def _start_tasks(self) -> None:
-        self._water.connection_restarted()
         self._reader.reset()
         self._last_frame_at = time.monotonic()
         self._last_fault_request = time.monotonic()
@@ -753,7 +752,17 @@ class SpaClient:
             self._state = self._state.with_status(message)
             self._last_status_at = now
             self._status_count += 1
-            self._water.observe(message, now, datetime.now(UTC))
+            self._water.observe(
+                message,
+                now,
+                datetime.now(UTC),
+                # Not the manual fallback: its "no" may just be the default.
+                has_circulation_pump=(
+                    self._state.has_circulation_pump
+                    if self._state.hardware_reported
+                    else None
+                ),
+            )
             water_changed = self._refresh_water_temperature(now)
             self._status_event.set()
             self._check_configured()
