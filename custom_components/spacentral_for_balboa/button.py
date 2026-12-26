@@ -54,3 +54,7 @@ class BalboaClearReminderButton(BalboaEntity, ButtonEntity):
             raise HomeAssistantError(
                 translation_domain=DOMAIN, translation_key="unknown_reminder"
             ) from err
+        except TimeoutError as err:
+            raise HomeAssistantError(
+                translation_domain=DOMAIN, translation_key="reminder_not_cleared"
+            ) from err

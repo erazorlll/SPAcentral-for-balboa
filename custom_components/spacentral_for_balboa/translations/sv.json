@@ -80,6 +80,11 @@
     }
   },
   "entity": {
+    "button": {
+      "clear_reminder": {
+        "name": "Kvittera påminnelse"
+      }
+    },
     "sensor": {
       "water_temperature": {
         "name": "Vattentemperatur"

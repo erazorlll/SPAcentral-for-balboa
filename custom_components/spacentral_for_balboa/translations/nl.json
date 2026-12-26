@@ -80,6 +80,11 @@
     }
   },
   "entity": {
+    "button": {
+      "clear_reminder": {
+        "name": "Herinnering bevestigen"
+      }
+    },
     "sensor": {
       "water_temperature": {
         "name": "Watertemperatuur"

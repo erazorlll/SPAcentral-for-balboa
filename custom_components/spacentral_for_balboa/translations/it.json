@@ -80,6 +80,11 @@
     }
   },
   "entity": {
+    "button": {
+      "clear_reminder": {
+        "name": "Conferma promemoria"
+      }
+    },
     "sensor": {
       "water_temperature": {
         "name": "Temperatura dell'acqua"

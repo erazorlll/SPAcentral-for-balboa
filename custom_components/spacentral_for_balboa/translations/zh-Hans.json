@@ -80,6 +80,11 @@
     }
   },
   "entity": {
+    "button": {
+      "clear_reminder": {
+        "name": "确认提醒"
+      }
+    },
     "sensor": {
       "water_temperature": {
         "name": "水温"

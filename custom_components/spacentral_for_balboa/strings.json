@@ -103,6 +103,9 @@
     }
   },
   "exceptions": {
+    "reminder_not_cleared": {
+      "message": "The spa did not confirm that the reminder was cleared. Please check the control panel."
+    },
     "unknown_reminder": {
       "message": "The spa is showing a message this integration does not know. Please check it on the control panel."
     }

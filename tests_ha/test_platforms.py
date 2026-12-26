@@ -427,6 +427,10 @@ async def test_clear_reminder_button(hass: HomeAssistant, spa) -> None:
 
     press = hass.async_create_task(_press_clear_reminder(hass))
     await asyncio.sleep(0.05)
+    assert not any(f[3:6].hex() == clear for f in transport.written)
+    # Sent only once a new status confirms the reminder is still standing.
+    transport._queue.put_nowait(_with_reminder(idle, 0x04))
+    await asyncio.sleep(0.05)
     # The spa moves on to the next reminder, which must be left standing.
     transport._queue.put_nowait(_with_reminder(idle, 0x0A))
     await press
@@ -434,8 +438,23 @@ async def test_clear_reminder_button(hass: HomeAssistant, spa) -> None:
     assert hass.states.get("sensor.whirlpool_reminder").state == "ph"
 
 
-async def test_unknown_message_is_shown_but_not_cleared(hass: HomeAssistant, spa) -> None:
+async def test_unconfirmed_clear_fails(
+    hass: HomeAssistant, spa, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from custom_components.spacentral_for_balboa.balboa import client as client_module
+
+    monkeypatch.setattr(client_module, "TOGGLE_CONFIRM_TIMEOUT", 0.05)
     _, transport = spa
+    idle = _frames("ew11_idle", StatusUpdate)[0]
+    transport._queue.put_nowait(_with_reminder(idle, 0x04))
+    await asyncio.sleep(0.05)
+    with pytest.raises(HomeAssistantError) as raised:
+        await _press_clear_reminder(hass)
+    assert raised.value.translation_key == "reminder_not_cleared"
+
+
+async def test_unknown_message_is_shown_but_not_cleared(hass: HomeAssistant, spa) -> None:
+    entry, transport = spa
     idle = _frames("ew11_idle", StatusUpdate)[0]
     transport._queue.put_nowait(_with_reminder(idle, 0x1E))
     await asyncio.sleep(0.05)
@@ -443,6 +462,19 @@ async def test_unknown_message_is_shown_but_not_cleared(hass: HomeAssistant, spa
     assert hass.states.get("sensor.whirlpool_reminder").state == "other"
     event = hass.states.get("event.whirlpool_reminder")
     assert event.attributes["event_type"] == "other"
+    fired_at = event.state
+
+    # Another unlisted code is another message.
+    transport._queue.put_nowait(_with_reminder(idle, 0x1F))
+    await asyncio.sleep(0.05)
+    assert hass.states.get("event.whirlpool_reminder").state != fired_at
+
+    from custom_components.spacentral_for_balboa.diagnostics import (
+        async_get_config_entry_diagnostics,
+    )
+
+    diagnostics = await async_get_config_entry_diagnostics(hass, entry)
+    assert diagnostics["spa"]["status"]["notification_code"] == 0x1F
 
     with pytest.raises(HomeAssistantError) as raised:
         await _press_clear_reminder(hass)

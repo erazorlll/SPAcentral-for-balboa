@@ -78,6 +78,13 @@ TOGGLE_LIMIT = 4
 #: matters for an on/off item: a resend after a toggle that did land, merely
 #: reported late, switches the item straight back.
 TOGGLE_LOST_AFTER_STATUSES = 4
+#: ... and only this long after the toggle, the longest status lag measured.
+#: Counting frames alone is not enough: after a stall a gateway can deliver a
+#: burst of old ones at once, right behind the toggle.
+TOGGLE_LOST_AFTER_SECONDS = 2.0
+#: A press this soon after a reminder was cleared cannot be meant for the next
+#: one: nobody has had time to read it.
+DOUBLE_PRESS_WINDOW = 2.0
 #: Spacing between the four configuration requests, so we do not flood the bus.
 REQUEST_INTERVAL = 0.2
 #: A filter-cycle write's own confirmation request (or its answer) can be lost
@@ -140,7 +147,11 @@ class SpaClient:
         self._pending_target_temperature: float | None = None
         self._target_write_generation = 0
 
-        self._notification_lock = asyncio.Lock()
+        # Clearing reminders: see `clear_notification`.
+        self._clear_lock = asyncio.Lock()
+        #: Status count and time of a clear toggle not yet seen to land.
+        self._clear_sent: tuple[int, float] | None = None
+        self._reminder_cleared_at = float("-inf")
 
         # On/off toggles (lights, aux, mister): see `_set_on_off`.
         self._on_off_locks: dict[ToggleItem, asyncio.Lock] = {}
@@ -551,13 +562,14 @@ class SpaClient:
         def superseded() -> bool:
             return self._on_off_generation[item] != generation
 
-        # Status frames counted when the last toggle went out.
-        sent_at: int | None = None
+        # Status frames counted when the last toggle went out, and when.
+        sent_at: tuple[int, float] | None = None
 
         def toggle_lost() -> bool:
             return (
                 sent_at is not None
-                and self._status_count - sent_at >= TOGGLE_LOST_AFTER_STATUSES
+                and self._status_count - sent_at[0] >= TOGGLE_LOST_AFTER_STATUSES
+                and time.monotonic() - sent_at[1] >= TOGGLE_LOST_AFTER_SECONDS
             )
 
         def settled() -> bool:
@@ -569,7 +581,7 @@ class SpaClient:
                     if superseded() or is_on() == on:
                         return
                     if sent_at is None or toggle_lost():
-                        sent_at = self._status_count
+                        sent_at = (self._status_count, time.monotonic())
                         await self._send(toggle(item))
                     with contextlib.suppress(TimeoutError):
                         await asyncio.wait_for(
@@ -594,53 +606,57 @@ class SpaClient:
         reminder's interval. With no reminder standing nothing is sent.
 
         Clears exactly one reminder. The controller may show the next one as
-        soon as the first is gone, so success is "no longer this reminder"
-        rather than "no reminder": retrying until none is left would
-        acknowledge maintenance nobody has read about. For the same reason a
-        toggle is resent only once it is known to be lost (see `_set_on_off`),
-        and a second press while the first is in flight does not carry over
-        to the next reminder.
+        soon as the first is gone, and one toggle too many would acknowledge
+        maintenance nobody has read about. So:
 
-        Raises ValueError for a message this library cannot name. It might be
+        - the reminder is confirmed by a new status before anything is sent;
+          the last one may be from before a silence or a lost connection
+        - success is "no longer this reminder", not "no reminder"
+        - a toggle is resent only once it is known to be lost, and that is
+          remembered across calls: a second press knows about the first one's
+          toggle even if that call gave up or was cancelled
+        - a press right after a reminder was cleared is taken for the second
+          half of a double press and ignored
+
+        Raises ValueError for a message this library cannot name: it might be
         a fault rather than maintenance, which belongs in front of someone
-        standing at the panel.
+        standing at the panel. Raises TimeoutError if the controller did not
+        confirm.
         """
         reminder = self._notification
         if reminder is Notification.NONE:
             return
         if reminder is Notification.OTHER:
             raise ValueError("cannot clear a message with an unknown code")
+        if time.monotonic() - self._reminder_cleared_at < DOUBLE_PRESS_WINDOW:
+            _LOGGER.debug("%s: ignoring a double press", self.description)
+            return
 
-        def cleared() -> bool:
-            return self._notification is not reminder
+        def settled() -> bool:
+            return self._notification is not reminder or self._clear_toggle_lost()
 
-        # Status frames counted when the last toggle went out.
-        sent_at: int | None = None
-
-        def toggle_lost() -> bool:
-            return (
-                sent_at is not None
-                and self._status_count - sent_at >= TOGGLE_LOST_AFTER_STATUSES
+        async with self._clear_lock:
+            await asyncio.wait_for(
+                self._await_status_since(time.monotonic()), TOGGLE_CONFIRM_TIMEOUT
             )
-
-        async with self._notification_lock:
-            for _ in range(TOGGLE_LIMIT):
-                if cleared():
-                    return
-                if sent_at is None or toggle_lost():
-                    sent_at = self._status_count
+            deadline = time.monotonic() + TOGGLE_LIMIT * TOGGLE_CONFIRM_TIMEOUT
+            while self._notification is reminder:
+                if self._clear_sent is None or self._clear_toggle_lost():
+                    self._clear_sent = (self._status_count, time.monotonic())
                     await self._send(toggle(ToggleItem.CLEAR_NOTIFICATION))
-                with contextlib.suppress(TimeoutError):
-                    await asyncio.wait_for(
-                        self._await_status_where(lambda: cleared() or toggle_lost()),
-                        TOGGLE_CONFIRM_TIMEOUT,
-                    )
-            if not cleared():
-                _LOGGER.warning(
-                    "%s: %s reminder was not cleared",
-                    self.description,
-                    reminder.name.lower(),
+                await asyncio.wait_for(
+                    self._await_status_where(settled), deadline - time.monotonic()
                 )
+
+    def _clear_toggle_lost(self) -> bool:
+        """Whether the last clear toggle demonstrably did not land."""
+        if self._clear_sent is None:
+            return False
+        statuses, sent_at = self._clear_sent
+        return (
+            self._status_count - statuses >= TOGGLE_LOST_AFTER_STATUSES
+            and time.monotonic() - sent_at >= TOGGLE_LOST_AFTER_SECONDS
+        )
 
     @property
     def _notification(self) -> Notification:
@@ -806,6 +822,13 @@ class SpaClient:
             self._state = self._state.with_status(message)
             self._last_status_at = time.monotonic()
             self._status_count += 1
+            if (
+                self._clear_sent is not None
+                and previous is not None
+                and previous.notification_code != message.notification_code
+            ):
+                self._clear_sent = None
+                self._reminder_cleared_at = self._last_status_at
             self._status_event.set()
             self._check_configured()
             # Ignore the clock ticking so listeners are not woken every minute.
@@ -920,7 +943,7 @@ def _significant_change(old: StatusUpdate, new: StatusUpdate) -> bool:
         or old.current_temperature != new.current_temperature
         or old.target_temperature != new.target_temperature
         or old.filter_cycle_running != new.filter_cycle_running
-        or old.notification != new.notification
+        or old.notification_code != new.notification_code
         or old.hold != new.hold
         or old.priming != new.priming
         or old.twenty_four_hour_time != new.twenty_four_hour_time

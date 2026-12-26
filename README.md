@@ -82,7 +82,9 @@ the control panel. In an automation, use the `button.press` action.
 
 - Clearing means "maintenance done": the spa restarts the interval for that reminder.
 - One press clears one reminder. If another one is waiting, the spa shows it next and it
-  needs its own press. Without a reminder the button does nothing.
+  needs its own press. A press within two seconds of the last clear is ignored as a
+  double press. Without a reminder the button does nothing.
+- If the spa does not confirm, the action fails with an error, so an automation notices.
 - A message this integration does not know shows as **Other message**. It could be a fault,
   so it can only be cleared on the control panel. Its code is in the diagnostics download
   as `notification_code` -- please report it so it can be added.

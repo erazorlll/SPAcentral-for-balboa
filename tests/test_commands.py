@@ -16,11 +16,11 @@ import pytest
 from balboa.client import TOGGLE_LIMIT, TOGGLE_LOST_AFTER_STATUSES, SpaClient
 from balboa.const import (
     HeatMode,
-    Notification,
     TemperatureRange,
     TemperatureUnit,
     ToggleItem,
 )
+from balboa.framing import build_frame
 from balboa.messages import (
     ControlConfiguration2,
     SetTemperatureMessage,
@@ -43,6 +43,12 @@ def _client_with(state: SpaState) -> tuple[SpaClient, FakeTransport]:
     client._state = state
     transport._connected = True
     return client, transport
+
+
+@pytest.fixture(autouse=True)
+def _no_wait_for_lost_toggles(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The simulated controller answers at once; do not wait out the bus lag."""
+    monkeypatch.setattr("balboa.client.TOGGLE_LOST_AFTER_SECONDS", 0.0)
 
 
 @pytest.fixture
@@ -672,129 +678,226 @@ async def test_apply_manual_hardware_never_overrides_the_real_thing(
     assert client.state.hardware is real
 
 
+async def test_a_burst_of_old_statuses_is_no_proof_of_a_lost_toggle(
+    single_speed_state: SpaState, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """After a stall a gateway delivers everything it buffered at once."""
+    monkeypatch.setattr("balboa.client.TOGGLE_LOST_AFTER_SECONDS", 0.1)
+    client, transport = _client_with(single_speed_state)
+    task = asyncio.create_task(client.set_light(0, True))
+    await asyncio.sleep(0)
+    for _ in range(TOGGLE_LOST_AFTER_STATUSES * 2):
+        _report(client)
+        await asyncio.sleep(0)
+    _report(client, lights=(True, False))
+    await task
+    assert len(transport.written) == 1
+
+
 # ── Clearing reminders ────────────────────────────────────────────────────────
 
 
-def _controller_queues_reminders(
-    client: SpaClient, *reminders: Notification, drop: int = 0, delay: float = 0.0
-) -> None:
-    """Show `reminders` one after another; each toggle that is not among the
-    first `drop` clears the one on display, reported `delay` seconds later."""
-    queue = [*reminders, Notification.NONE]
-    _report(client, notification=queue[0])
-    original_send = client._send
-    seen = 0
+class ReminderSpa:
+    """A controller with a queue of reminders, reporting through real frames.
 
-    def clear() -> None:
-        if len(queue) > 1:
-            queue.pop(0)
-        _report(client, notification=queue[0])
+    Each clear toggle that is not among the first `drop` removes the reminder
+    on display, `lag` seconds later.
+    """
 
-    async def send_and_clear(frame: bytes) -> None:
-        nonlocal seen
-        await original_send(frame)
-        assert parse_frame(frame).item is ToggleItem.CLEAR_NOTIFICATION
-        seen += 1
-        if seen <= drop:
-            return
-        if delay:
-            asyncio.get_running_loop().call_later(delay, clear)
-        else:
-            clear()
+    def __init__(self, *codes: int, drop: int = 0, lag: float = 0.0) -> None:
+        self.queue = list(codes)
+        self.drop = drop
+        self.lag = lag
+        self.client, self.transport = _client_with(SpaState())
+        write = self.transport.write
 
-    client._send = send_and_clear  # type: ignore[method-assign]
+        async def receive(frame: bytes) -> None:
+            await write(frame)
+            assert parse_frame(frame).item is ToggleItem.CLEAR_NOTIFICATION
+            if len(self.transport.written) > self.drop:
+                asyncio.get_running_loop().call_later(self.lag, self._clear)
+
+        self.transport.write = receive  # type: ignore[method-assign]
+        self.report()
+
+    def _clear(self) -> None:
+        if self.queue:
+            self.queue.pop(0)
+
+    def frame(self) -> bytes:
+        payload = bytearray(STATUS_IDLE[5:-2])
+        if self.queue:
+            payload[1], payload[6] = 0x03, self.queue[0]
+        return build_frame(STATUS_IDLE[2], STATUS_IDLE[3:5], bytes(payload))
+
+    def report(self, frame: bytes | None = None) -> bool:
+        return self.client._handle(frame or self.frame())
+
+    @contextlib.asynccontextmanager
+    async def running(self) -> AsyncIterator[None]:
+        """Report every few milliseconds, as a live spa does every 300."""
+
+        async def tick() -> None:
+            while True:
+                await asyncio.sleep(0.005)
+                self.report()
+
+        task = asyncio.create_task(tick())
+        try:
+            yield
+        finally:
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+
+    @property
+    def toggles(self) -> int:
+        return len(self.transport.written)
 
 
-def _reminder(client: SpaClient) -> Notification:
-    assert client.state.status is not None
-    return client.state.status.notification
+@pytest.fixture
+def _short_waits(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("balboa.client.TOGGLE_CONFIRM_TIMEOUT", 0.1)
+    monkeypatch.setattr("balboa.client.TOGGLE_LOST_AFTER_SECONDS", 0.06)
 
 
-async def test_clear_notification_without_a_reminder_sends_nothing(
-    single_speed_state: SpaState,
-) -> None:
-    client, transport = _client_with(single_speed_state)
+async def test_clearing_without_a_reminder_sends_nothing() -> None:
+    spa = ReminderSpa()
+    await spa.client.clear_notification()
+    client, transport = _client_with(SpaState())  # no status at all yet
     await client.clear_notification()
+    assert spa.toggles == 0
     assert transport.written == []
 
 
-async def test_clear_notification_before_any_status_sends_nothing() -> None:
-    client, transport = _client_with(SpaState())
-    await client.clear_notification()
-    assert transport.written == []
+@pytest.mark.usefixtures("_short_waits")
+async def test_clearing_leaves_the_next_reminder_alone() -> None:
+    """Nobody has read the second one yet."""
+    spa = ReminderSpa(0x04, 0x0A)
+    async with spa.running():
+        await spa.client.clear_notification()
+        await asyncio.sleep(0.15)
+    assert spa.toggles == 1
+    assert spa.queue == [0x0A]
 
 
-async def test_clear_notification_sends_one_toggle(
-    single_speed_state: SpaState,
-) -> None:
-    client, transport = _client_with(single_speed_state)
-    _controller_queues_reminders(client, Notification.FILTER)
-    await client.clear_notification()
-    assert len(transport.written) == 1
-    assert _reminder(client) is Notification.NONE
+@pytest.mark.usefixtures("_short_waits")
+async def test_clearing_waits_for_a_late_report() -> None:
+    """Several statuses still show the reminder after the toggle landed."""
+    spa = ReminderSpa(0x04, 0x0A, lag=0.04)
+    async with spa.running():
+        await spa.client.clear_notification()
+        await asyncio.sleep(0.1)
+    assert spa.toggles == 1
+    assert spa.queue == [0x0A]
 
 
-async def test_clear_notification_leaves_the_next_reminder_alone(
-    single_speed_state: SpaState,
-) -> None:
-    """Nobody has read the second reminder yet."""
-    client, transport = _client_with(single_speed_state)
-    _controller_queues_reminders(client, Notification.FILTER, Notification.PH)
-    async with _status_stream(client):
-        await client.clear_notification()
-    assert len(transport.written) == 1
-    assert _reminder(client) is Notification.PH
+@pytest.mark.usefixtures("_short_waits")
+async def test_clearing_is_not_misled_by_a_burst_of_old_statuses() -> None:
+    spa = ReminderSpa(0x04, 0x0A)
+    old = spa.frame()
+    task = asyncio.create_task(spa.client.clear_notification())
+    await asyncio.sleep(0)
+    for _ in range(TOGGLE_LOST_AFTER_STATUSES * 2):
+        spa.report(old)
+        await asyncio.sleep(0)
+    async with spa.running():
+        await task
+        await asyncio.sleep(0.1)
+    assert spa.toggles == 1
+    assert spa.queue == [0x0A]
 
 
-async def test_double_press_clears_one_reminder(single_speed_state: SpaState) -> None:
-    """The second press was meant for the reminder the first one cleared."""
-    client, transport = _client_with(single_speed_state)
-    _controller_queues_reminders(client, Notification.FILTER, Notification.PH, delay=0.01)
-    await asyncio.gather(client.clear_notification(), client.clear_notification())
-    assert len(transport.written) == 1
-    assert _reminder(client) is Notification.PH
+@pytest.mark.usefixtures("_short_waits")
+async def test_clearing_resends_a_lost_toggle() -> None:
+    spa = ReminderSpa(0x09, 0x0A, drop=1)
+    async with spa.running():
+        await spa.client.clear_notification()
+    assert spa.toggles == 2
+    assert spa.queue == [0x0A]
 
 
-async def test_clear_notification_resends_a_lost_toggle(
-    single_speed_state: SpaState,
-) -> None:
-    client, transport = _client_with(single_speed_state)
-    _controller_queues_reminders(client, Notification.SANITIZER, Notification.PH, drop=1)
-    async with _status_stream(client):
-        await client.clear_notification()
-    assert len(transport.written) == 2
-    assert _reminder(client) is Notification.PH
+@pytest.mark.usefixtures("_short_waits")
+async def test_clearing_checks_that_the_reminder_still_stands() -> None:
+    """The last status can be from before a silence or a lost connection."""
+    spa = ReminderSpa(0x04, 0x0A)
+    spa.queue.pop(0)  # cleared at the panel, not reported yet
+    async with spa.running():
+        await spa.client.clear_notification()
+    assert spa.toggles == 0
+    assert spa.queue == [0x0A]
 
 
-async def test_clear_notification_never_resends_into_a_silent_bus(
-    single_speed_state: SpaState,
-    caplog: pytest.LogCaptureFixture,
+@pytest.mark.usefixtures("_short_waits")
+async def test_clearing_sends_nothing_into_a_silent_bus() -> None:
+    spa = ReminderSpa(0x04)
+    with pytest.raises(TimeoutError):
+        await spa.client.clear_notification()
+    assert spa.toggles == 0
+
+
+@pytest.mark.usefixtures("_short_waits")
+async def test_clearing_gives_up_and_says_so() -> None:
+    spa = ReminderSpa(0x04, drop=100)
+    async with spa.running():
+        with pytest.raises(TimeoutError):
+            await spa.client.clear_notification()
+    assert spa.toggles >= 2
+
+
+@pytest.mark.usefixtures("_short_waits")
+@pytest.mark.parametrize("pause", [0.0, 0.05])
+async def test_a_double_press_clears_one_reminder(pause: float) -> None:
+    """In flight or already confirmed when the second half arrives."""
+    spa = ReminderSpa(0x04, 0x0A)
+    async with spa.running():
+        first = asyncio.create_task(spa.client.clear_notification())
+        await asyncio.sleep(pause)
+        await spa.client.clear_notification()
+        await first
+        await asyncio.sleep(0.1)
+    assert spa.toggles == 1
+    assert spa.queue == [0x0A]
+
+
+@pytest.mark.usefixtures("_short_waits")
+async def test_the_next_reminder_can_be_cleared_with_its_own_press(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr("balboa.client.TOGGLE_CONFIRM_TIMEOUT", 0.02)
-    client, transport = _client_with(single_speed_state)
-    _controller_queues_reminders(client, Notification.PH, drop=TOGGLE_LIMIT)
-    await client.clear_notification()
-    assert len(transport.written) == 1
-    assert "ph reminder was not cleared" in caplog.text
+    monkeypatch.setattr("balboa.client.DOUBLE_PRESS_WINDOW", 0.02)
+    spa = ReminderSpa(0x04, 0x0A)
+    async with spa.running():
+        await spa.client.clear_notification()
+        await asyncio.sleep(0.05)
+        await spa.client.clear_notification()
+    assert spa.toggles == 2
+    assert spa.queue == []
 
 
-async def test_clear_notification_gives_up_after_the_limit(
-    single_speed_state: SpaState, caplog: pytest.LogCaptureFixture
-) -> None:
-    client, transport = _client_with(single_speed_state)
-    _controller_queues_reminders(client, Notification.PH, drop=TOGGLE_LIMIT)
-    async with _status_stream(client):
-        await client.clear_notification()
-    assert len(transport.written) == TOGGLE_LIMIT
-    assert "ph reminder was not cleared" in caplog.text
+@pytest.mark.usefixtures("_short_waits")
+async def test_a_cancelled_press_is_not_forgotten() -> None:
+    """An automation restarting mid-press must not toggle on top of it."""
+    spa = ReminderSpa(0x04, 0x0A, lag=0.04)
+    async with spa.running():
+        first = asyncio.create_task(spa.client.clear_notification())
+        await asyncio.sleep(0.02)
+        assert spa.toggles == 1
+        first.cancel()
+        await spa.client.clear_notification()
+        await asyncio.sleep(0.1)
+    assert spa.toggles == 1
+    assert spa.queue == [0x0A]
 
 
-async def test_clear_notification_refuses_an_unknown_message(
-    single_speed_state: SpaState,
-) -> None:
-    client, transport = _client_with(single_speed_state)
-    _report(client, notification=Notification.OTHER)
+async def test_clearing_refuses_an_unknown_message() -> None:
+    spa = ReminderSpa(0x1E)
     with pytest.raises(ValueError, match="unknown code"):
-        await client.clear_notification()
-    assert transport.written == []
+        await spa.client.clear_notification()
+    assert spa.toggles == 0
+
+
+async def test_a_different_unknown_message_notifies() -> None:
+    spa = ReminderSpa(0x1E, 0x1F)
+    assert not spa.report()
+    spa.queue.pop(0)
+    assert spa.report()

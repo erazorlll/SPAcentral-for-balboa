@@ -80,6 +80,11 @@
     }
   },
   "entity": {
+    "button": {
+      "clear_reminder": {
+        "name": "Подтвердить напоминание"
+      }
+    },
     "sensor": {
       "water_temperature": {
         "name": "Температура воды"

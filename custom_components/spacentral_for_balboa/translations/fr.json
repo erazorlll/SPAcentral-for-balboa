@@ -80,6 +80,11 @@
     }
   },
   "entity": {
+    "button": {
+      "clear_reminder": {
+        "name": "Acquitter le rappel"
+      }
+    },
     "sensor": {
       "water_temperature": {
         "name": "Température de l'eau"

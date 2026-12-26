@@ -38,20 +38,21 @@ class BalboaReminder(BalboaEntity, EventEntity):
 
     def __init__(self, entry: SpaConfigEntry) -> None:
         super().__init__(entry, "reminder")
-        self._last = Notification.NONE
+        # The raw code: two unlisted ones are two different messages.
+        self._last = 0
 
     @callback
     def _handle_update(self) -> None:
         """Only the transition is an event; a standing reminder is not."""
         status = self.spa.status
-        current = status.notification if status else Notification.NONE
-        if current is not self._last:
+        current = status.notification_code if status else 0
+        if current != self._last:
             self._last = current
-            if current is not Notification.NONE:
-                self._trigger_event(current.name.lower())
+            if status and status.notification is not Notification.NONE:
+                self._trigger_event(status.notification.name.lower())
         self.async_write_ha_state()
 
     async def async_added_to_hass(self) -> None:
         status = self.spa.status
-        self._last = status.notification if status else Notification.NONE
+        self._last = status.notification_code if status else 0
         self.async_on_remove(self._client.subscribe(self._handle_update))
