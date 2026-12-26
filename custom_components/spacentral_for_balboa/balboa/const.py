@@ -95,6 +95,21 @@ FAULT_CODES: dict[int, str] = {
 }
 
 
+class SpaMode(IntEnum):
+    """Operating mode of the controller, byte 0 of the status frame.
+
+    A code, not a bit field: testing bits of it reads INITIALIZING, AB_TEMPS
+    and TEST as HOLD.
+    """
+
+    RUNNING = 0x00
+    INITIALIZING = 0x01
+    HOLD = 0x05
+    #: Running, with the display showing both temperature sensors.
+    AB_TEMPS = 0x14
+    TEST = 0x17
+
+
 class ToggleItem(IntEnum):
     """Items that can be cycled with a TOGGLE_ITEM message."""
 

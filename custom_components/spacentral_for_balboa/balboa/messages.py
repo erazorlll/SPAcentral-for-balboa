@@ -18,6 +18,7 @@ from .const import (
     HeatMode,
     MessageType,
     Notification,
+    SpaMode,
     TemperatureRange,
     TemperatureUnit,
     ToggleItem,
@@ -283,6 +284,18 @@ class StatusUpdate(Message):
     #: The reminder code as sent, 0 when there is none. Tells apart what
     #: `Notification.OTHER` lumps together.
     notification_code: int = 0
+    #: Byte 0 as sent; see `SpaMode` for the known codes.
+    mode: int = SpaMode.RUNNING
+
+    @property
+    def hold_switchable(self) -> bool:
+        """Whether HOLD can be started or ended: not while the controller is
+        starting up, priming, testing or in a mode this library cannot name."""
+        return not self.priming and self.mode in (
+            SpaMode.RUNNING,
+            SpaMode.HOLD,
+            SpaMode.AB_TEMPS,
+        )
 
 
 # ── Parsing ───────────────────────────────────────────────────────────────────
@@ -325,7 +338,7 @@ def _parse_status(channel: int, raw: bytes, data: bytes) -> Message:
     return StatusUpdate(
         channel=channel,
         raw=raw,
-        hold=bool(data[0] & 0x05),
+        hold=data[0] == SpaMode.HOLD,
         priming=data[1] == 0x01,
         heat_mode=heat_mode,
         notification=notification,
@@ -354,6 +367,7 @@ def _parse_status(channel: int, raw: bytes, data: bytes) -> Message:
         minute=data[4],
         current_temperature=current,
         target_temperature=target,
+        mode=data[0],
     )
 
 

@@ -14,12 +14,7 @@ from dataclasses import replace
 
 import pytest
 from balboa.client import TOGGLE_LIMIT, TOGGLE_LOST_AFTER_STATUSES, SpaClient
-from balboa.const import (
-    HeatMode,
-    TemperatureRange,
-    TemperatureUnit,
-    ToggleItem,
-)
+from balboa.const import HeatMode, TemperatureRange, TemperatureUnit, ToggleItem
 from balboa.framing import build_frame
 from balboa.messages import (
     ControlConfiguration2,
@@ -901,3 +896,110 @@ async def test_a_different_unknown_message_notifies() -> None:
     assert not spa.report()
     spa.queue.pop(0)
     assert spa.report()
+
+
+# ── HOLD ──────────────────────────────────────────────────────────────────────
+
+
+def _status_frame(mode: int, flags: int = 0) -> bytes:
+    payload = bytes([mode, flags]) + STATUS_IDLE[7:-2]
+    return build_frame(STATUS_IDLE[2], STATUS_IDLE[3:5], payload)
+
+
+def _hold_client(state: SpaState, mode: int = 0x00) -> tuple[SpaClient, FakeTransport]:
+    """A client whose last status, in the given mode, has only just arrived."""
+    client, transport = _client_with(state)
+    client._handle(_status_frame(mode))
+    return client, transport
+
+
+def _controller_follows_hold(client: SpaClient, *, drop: int = 0) -> None:
+    """Apply every HOLD toggle except the first `drop`."""
+    original_send = client._send
+    seen = 0
+
+    async def send_and_apply(frame: bytes) -> None:
+        nonlocal seen
+        await original_send(frame)
+        assert parse_frame(frame).item is ToggleItem.HOLD
+        seen += 1
+        if seen > drop:
+            assert client.state.status is not None
+            client._handle(_status_frame(0x00 if client.state.status.hold else 0x05))
+
+    client._send = send_and_apply  # type: ignore[method-assign]
+
+
+async def test_hold_toggles_only_when_the_state_differs(
+    single_speed_state: SpaState,
+) -> None:
+    client, transport = _hold_client(single_speed_state)
+    _controller_follows_hold(client)
+    for wanted in (True, True, False, False):
+        await client.set_hold(wanted)
+        assert client.state.status.hold is wanted
+    assert len(transport.written) == 2
+
+
+async def test_a_lost_hold_toggle_is_resent(single_speed_state: SpaState) -> None:
+    client, transport = _hold_client(single_speed_state)
+    _controller_follows_hold(client, drop=1)
+    async with _status_stream(client):
+        await client.set_hold(True)
+    assert client.state.status.hold
+    assert len(transport.written) == 2
+
+
+async def test_hold_works_again_after_a_command_that_never_landed(
+    single_speed_state: SpaState, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A failed command must not lock the switch until the next restart."""
+    client, transport = _hold_client(single_speed_state)
+    _controller_follows_hold(client, drop=TOGGLE_LIMIT)
+    async with _status_stream(client):
+        await client.set_hold(True)
+        assert "hold did not switch on" in caplog.text
+        assert client.pending_on(ToggleItem.HOLD) is None
+
+        await client.set_hold(True)
+    assert client.state.status.hold
+    assert len(transport.written) == TOGGLE_LIMIT + 1
+
+
+async def test_hold_can_be_switched_with_ab_temperatures_shown(
+    single_speed_state: SpaState,
+) -> None:
+    client, transport = _hold_client(single_speed_state, 0x14)
+    _controller_follows_hold(client)
+    await client.set_hold(True)
+    assert client.state.status.hold
+    assert len(transport.written) == 1
+
+
+@pytest.mark.parametrize(("mode", "flags"), [(0x01, 0), (0x17, 0), (0x42, 0), (0x00, 1)])
+async def test_hold_is_refused_outside_normal_operation(
+    single_speed_state: SpaState, mode: int, flags: int
+) -> None:
+    client, transport = _hold_client(single_speed_state)
+    client._handle(_status_frame(mode, flags))
+    with pytest.raises(ValueError, match="cannot be switched"):
+        await client.set_hold(True)
+    assert transport.written == []
+
+
+async def test_hold_is_refused_on_a_stale_status(single_speed_state: SpaState) -> None:
+    """Other frames can keep the link available while the status is old."""
+    client, transport = _hold_client(single_speed_state)
+    client._last_frame_at = client._last_status_at
+    client._last_status_at -= 60
+    assert client.available
+    with pytest.raises(ValueError, match="cannot be switched"):
+        await client.set_hold(True)
+    assert transport.written == []
+
+
+async def test_a_mode_change_notifies(single_speed_state: SpaState) -> None:
+    """The switch's availability depends on it."""
+    client, _ = _hold_client(single_speed_state)
+    assert client._handle(_status_frame(0x17))
+    assert not client._handle(_status_frame(0x17))

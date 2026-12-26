@@ -537,6 +537,23 @@ class SpaClient:
             lambda: bool(self._state.status and self._state.status.mister),
         )
 
+    async def set_hold(self, on: bool) -> None:
+        """Start or end HOLD, the mode that stops the pumps for maintenance.
+
+        The controller also ends it on its own after a while. Raises
+        ValueError when the current status does not allow switching: HOLD is a
+        toggle, so sending it without knowing the state could do the opposite.
+        """
+        status = self._state.status
+        fresh = time.monotonic() - self._last_status_at < STALE_AFTER
+        if status is None or not fresh or not status.hold_switchable:
+            raise ValueError("HOLD cannot be switched right now")
+        await self._set_on_off(
+            ToggleItem.HOLD,
+            on,
+            lambda: bool(self._state.status and self._state.status.hold),
+        )
+
     async def _set_on_off(
         self, item: ToggleItem, on: bool, is_on: Callable[[], bool]
     ) -> None:
@@ -985,7 +1002,7 @@ def _significant_change(old: StatusUpdate, new: StatusUpdate) -> bool:
         or old.target_temperature != new.target_temperature
         or old.filter_cycle_running != new.filter_cycle_running
         or old.notification_code != new.notification_code
-        or old.hold != new.hold
+        or old.mode != new.mode
         or old.priming != new.priming
         or old.twenty_four_hour_time != new.twenty_four_hour_time
     )

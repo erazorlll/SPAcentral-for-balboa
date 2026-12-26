@@ -74,6 +74,28 @@ def test_status_reminder(
     assert status.notification_code == expected_code
 
 
+@pytest.mark.parametrize(
+    ("mode", "flags", "hold", "switchable"),
+    [
+        (0x00, 0x00, False, True),
+        (0x00, 0x03, False, True),  # a reminder is standing
+        (0x00, 0x01, False, False),  # priming
+        (0x05, 0x00, True, True),
+        # Codes sharing bits with 0x05: these used to read as HOLD.
+        (0x01, 0x00, False, False),
+        (0x14, 0x00, False, True),
+        (0x17, 0x00, False, False),
+    ],
+)
+def test_status_mode(mode: int, flags: int, hold: bool, switchable: bool) -> None:
+    payload = bytes([mode, flags]) + STATUS_IDLE[7:-2]
+    status = parse_frame(build_frame(0xFF, STATUS_IDLE[3:5], payload))
+    assert isinstance(status, StatusUpdate)
+    assert status.mode == mode
+    assert status.hold is hold
+    assert status.hold_switchable is switchable
+
+
 def test_truncated_status_is_not_fatal() -> None:
     """A short frame must degrade to Unknown rather than raise."""
     short = STATUS_IDLE[:10] + STATUS_IDLE[-2:]

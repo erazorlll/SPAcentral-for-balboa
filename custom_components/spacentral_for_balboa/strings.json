@@ -108,6 +108,9 @@
     },
     "unknown_reminder": {
       "message": "The spa is showing a message this integration does not know. Please check it on the control panel."
+    },
+    "hold_not_switchable": {
+      "message": "HOLD cannot be switched right now. The spa is starting up, in a test mode, or has not reported its state recently."
     }
   },
   "entity": {
@@ -251,6 +254,9 @@
       }
     },
     "switch": {
+      "hold_mode": {
+        "name": "Hold mode"
+      },
       "aux_1": {
         "name": "Auxiliary 1"
       },

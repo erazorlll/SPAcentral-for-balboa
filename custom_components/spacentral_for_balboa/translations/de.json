@@ -108,6 +108,9 @@
     },
     "unknown_reminder": {
       "message": "Der Whirlpool zeigt eine Meldung, die diese Integration nicht kennt. Bitte am Bedienfeld prüfen."
+    },
+    "hold_not_switchable": {
+      "message": "Der Wartungsmodus lässt sich gerade nicht schalten. Der Whirlpool startet, ist im Testmodus oder hat seinen Zustand länger nicht gemeldet."
     }
   },
   "entity": {
@@ -251,6 +254,9 @@
       }
     },
     "switch": {
+      "hold_mode": {
+        "name": "Wartungsmodus"
+      },
       "aux_1": {
         "name": "Zusatz 1"
       },

@@ -60,7 +60,7 @@ Only for hardware the controller actually reports — a spa with three pumps get
 | `climate` | water and target temperature, heating action, heat mode, temperature range |
 | `fan` | pumps 1–6 and the blower, single- and two-speed |
 | `light` | lights 1–2 |
-| `switch` | auxiliary outputs, mister, second filter cycle |
+| `switch` | auxiliary outputs, mister, HOLD mode, second filter cycle |
 | `time` / `number` | filter cycle start times and durations |
 | `sensor` | water and target temperature, heat mode, temperature range, reminder, last fault |
 | `binary_sensor` | heating, circulation pump, filter cycles, priming, hold |
@@ -133,6 +133,18 @@ the control panel. In an automation, use the `button.press` action.
   as `notification_code` -- please report it so it can be added.
 
 Diagnostics can be downloaded from the device page, with the address and MAC redacted.
+
+### HOLD mode
+
+The **Hold mode** switch starts or ends the spa's maintenance mode, which stops the pumps
+so that you can change the filter, for example. The switch also follows changes made on the
+control panel and the controller ending HOLD on its own after a while.
+
+- A command lost on the bus is repeated, but only once the spa has clearly reported that
+  nothing changed.
+- The switch is unavailable while the spa is starting up, priming or in a test mode.
+- **Do not rely on it for electrical safety.** Before working on the equipment, switch off
+  the power.
 
 ## Why
 

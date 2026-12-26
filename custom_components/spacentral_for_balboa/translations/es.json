@@ -194,6 +194,9 @@
       }
     },
     "switch": {
+      "hold_mode": {
+        "name": "Retención"
+      },
       "aux_1": {
         "name": "Auxiliar 1"
       },

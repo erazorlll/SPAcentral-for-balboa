@@ -194,6 +194,9 @@
       }
     },
     "switch": {
+      "hold_mode": {
+        "name": "Håll"
+      },
       "aux_1": {
         "name": "Extrautgång 1"
       },
