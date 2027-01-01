@@ -7,6 +7,7 @@ import contextlib
 import logging
 import time
 from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from random import uniform
 
@@ -115,6 +116,14 @@ CONFIGURATION_RETRIES = 4
 CONFIGURATION_RETRY_DELAY = 3.0
 
 
+@dataclass(frozen=True, slots=True, eq=False)
+class _ToggleCall:
+    """One running call of `SpaClient._toggle_until`, told apart by identity."""
+
+    #: What to show for an on/off item while the call is running.
+    pending: bool | None
+
+
 class SpaClient:
     """Talks to one spa controller.
 
@@ -162,10 +171,13 @@ class SpaClient:
         self._clear_sent: tuple[int, float] | None = None
         self._reminder_cleared_at = float("-inf")
 
-        # On/off toggles (lights, aux, mister): see `_set_on_off`.
-        self._on_off_locks: dict[ToggleItem, asyncio.Lock] = {}
-        self._on_off_generation: dict[ToggleItem, int] = {}
-        self._pending_on_off: dict[ToggleItem, bool] = {}
+        # Toggles: see `_toggle_until`.
+        self._toggle_locks: dict[ToggleItem, asyncio.Lock] = {}
+        #: Per item, the calls still running, newest last: only that one counts.
+        self._toggle_calls: dict[ToggleItem, list[_ToggleCall]] = {}
+        #: Per item, the last toggle not yet seen to land: the state it was
+        #: sent against, the status count and the time.
+        self._toggle_sent: dict[ToggleItem, tuple[object, int, float]] = {}
 
     # ── Properties ───────────────────────────────────────────────────────────
 
@@ -198,7 +210,7 @@ class SpaClient:
         """The most recently requested target temperature, until confirmed.
 
         A write can take up to `TOGGLE_CONFIRM_TIMEOUT` to be reflected in a
-        status frame, same as a toggle (see `_send_toggle_and_await_status`).
+        status frame, same as a toggle (see `_toggle_until`).
         Exposing the requested value in the meantime keeps the entity from
         flashing back to the last confirmed value while that is in flight;
         `set_target_temperature` clears it once the write is confirmed, or
@@ -215,7 +227,8 @@ class SpaClient:
         entity would flip back to the old state in the meantime -- inviting
         a second press that sends a second toggle and cancels the first.
         """
-        return self._pending_on_off.get(item)
+        calls = self._toggle_calls.get(item)
+        return calls[-1].pending if calls else None
 
     @property
     def water_temperature_age(self) -> float | None:
@@ -323,7 +336,7 @@ class SpaClient:
 
     async def set_target_temperature(self, temperature: float) -> None:
         """Set the target temperature, confirming it landed like the
-        toggle-based setters do (see `_send_toggle_and_await_status`).
+        toggle-based setters do (see `_toggle_until`).
 
         This write is as exposed to a lost/collided frame as any other on
         this bus, but unlike a toggle nothing else would ever notice or
@@ -489,21 +502,6 @@ class SpaClient:
     async def toggle_item(self, item: ToggleItem) -> None:
         await self._send(toggle(item))
 
-    async def _send_toggle_and_await_status(self, item: ToggleItem) -> None:
-        """Send one toggle, then wait for a status frame sent after it.
-
-        Reading `self._state` right after sending would often still see the
-        pre-toggle status: our own transmission can delay the next one by up
-        to 2 s (measured). Waiting here, rather than in every caller, means a
-        caller's next state check reflects the toggle it just sent.
-        """
-        sent_at = time.monotonic()
-        await self._send(toggle(item))
-        with contextlib.suppress(TimeoutError):
-            await asyncio.wait_for(
-                self._await_status_since(sent_at), TOGGLE_CONFIRM_TIMEOUT
-            )
-
     async def _await_status_since(self, since: float) -> None:
         while self._last_status_at <= since:
             self._status_event.clear()
@@ -513,6 +511,13 @@ class SpaClient:
         while not condition():
             self._status_event.clear()
             await self._status_event.wait()
+
+    def _status_caught_up(self, statuses: int, sent_at: float) -> bool:
+        """Whether a command sent back then would show in the status by now."""
+        return (
+            self._status_count - statuses >= TOGGLE_LOST_AFTER_STATUSES
+            and time.monotonic() - sent_at >= TOGGLE_LOST_AFTER_SECONDS
+        )
 
     async def set_pump(self, index: int, speed: int) -> None:
         """Drive pump `index` to `speed` (0 = off).
@@ -527,10 +532,12 @@ class SpaClient:
             raise ValueError(f"pump {index + 1} is not fitted")
 
         item = ToggleItem.pump(index)
-        for _ in range(TOGGLE_LIMIT):
-            if self._pump_reached(index, speed, speeds):
-                return
-            await self._send_toggle_and_await_status(item)
+        if await self._toggle_until(
+            item,
+            lambda: self._pump_reached(index, speed, speeds),
+            lambda: self._state.pump_state(index),
+        ):
+            return
         _LOGGER.debug(
             "%s: pump %d did not reach %s after %d toggles",
             self.description,
@@ -570,15 +577,18 @@ class SpaClient:
         ValueError when the current status does not allow switching: HOLD is a
         toggle, so sending it without knowing the state could do the opposite.
         """
-        status = self._state.status
-        fresh = time.monotonic() - self._last_status_at < STALE_AFTER
-        if status is None or not fresh or not status.hold_switchable:
+
+        def is_on() -> bool:
+            # Asked again before every toggle: the spa may have restarted since.
+            status = self._state.status
+            if status is None or not status.hold_switchable:
+                raise ValueError("HOLD cannot be switched right now")
+            return status.hold
+
+        if not self.available:
             raise ValueError("HOLD cannot be switched right now")
-        await self._set_on_off(
-            ToggleItem.HOLD,
-            on,
-            lambda: bool(self._state.status and self._state.status.hold),
-        )
+        is_on()
+        await self._set_on_off(ToggleItem.HOLD, on, is_on)
 
     async def _set_on_off(
         self, item: ToggleItem, on: bool, is_on: Callable[[], bool]
@@ -594,61 +604,15 @@ class SpaClient:
 
         For an on/off item a resend is only safe once the first toggle is
         known to be lost: resending one that landed but is reported late
-        switches the item straight back. So unlike `set_pump` this does not
-        retry on a timeout; it resends only after `TOGGLE_LOST_AFTER_STATUSES`
-        status frames have arrived since the toggle, all still showing the
-        old state. A bus that falls silent meanwhile is waited out, up to
-        `TOGGLE_LIMIT` x `TOGGLE_CONFIRM_TIMEOUT`, rather than toggled into.
-
-        Calls for the same item run one after another, so each one judges
-        the state its predecessor left confirmed rather than a stale one.
-        Only the newest request matters: an older call stops at its next
-        check once a newer one exists, and leaves the pending state to it.
+        switches the item straight back. `_toggle_until` sees to that.
         """
-        generation = self._on_off_generation.get(item, 0) + 1
-        self._on_off_generation[item] = generation
-        self._pending_on_off[item] = on
-        self._notify()
-
-        def superseded() -> bool:
-            return self._on_off_generation[item] != generation
-
-        # Status frames counted when the last toggle went out, and when.
-        sent_at: tuple[int, float] | None = None
-
-        def toggle_lost() -> bool:
-            return (
-                sent_at is not None
-                and self._status_count - sent_at[0] >= TOGGLE_LOST_AFTER_STATUSES
-                and time.monotonic() - sent_at[1] >= TOGGLE_LOST_AFTER_SECONDS
+        if not await self._toggle_until(item, lambda: is_on() == on, is_on, pending=on):
+            _LOGGER.warning(
+                "%s: %s did not switch %s",
+                self.description,
+                item.name.lower(),
+                "on" if on else "off",
             )
-
-        def settled() -> bool:
-            return is_on() == on or toggle_lost()
-
-        try:
-            async with self._on_off_locks.setdefault(item, asyncio.Lock()):
-                for _ in range(TOGGLE_LIMIT):
-                    if superseded() or is_on() == on:
-                        return
-                    if sent_at is None or toggle_lost():
-                        sent_at = (self._status_count, time.monotonic())
-                        await self._send(toggle(item))
-                    with contextlib.suppress(TimeoutError):
-                        await asyncio.wait_for(
-                            self._await_status_where(settled), TOGGLE_CONFIRM_TIMEOUT
-                        )
-                if not superseded() and is_on() != on:
-                    _LOGGER.warning(
-                        "%s: %s did not switch %s",
-                        self.description,
-                        item.name.lower(),
-                        "on" if on else "off",
-                    )
-        finally:
-            if not superseded():
-                self._pending_on_off.pop(item, None)
-                self._notify()
 
     async def clear_notification(self) -> None:
         """Acknowledge the reminder showing right now, like on the panel.
@@ -701,13 +665,7 @@ class SpaClient:
 
     def _clear_toggle_lost(self) -> bool:
         """Whether the last clear toggle demonstrably did not land."""
-        if self._clear_sent is None:
-            return False
-        statuses, sent_at = self._clear_sent
-        return (
-            self._status_count - statuses >= TOGGLE_LOST_AFTER_STATUSES
-            and time.monotonic() - sent_at >= TOGGLE_LOST_AFTER_SECONDS
-        )
+        return self._clear_sent is not None and self._status_caught_up(*self._clear_sent)
 
     @property
     def _notification(self) -> Notification:
@@ -719,12 +677,17 @@ class SpaClient:
         speeds = self._state.blower_speeds
         if speeds == 0:
             raise ValueError("this spa has no blower")
-        for _ in range(TOGGLE_LIMIT):
-            current = self._state.status.blower if self._state.status else 0
-            reached = (current != 0) == (speed != 0) if speeds == 1 else current == speed
-            if reached:
-                return
-            await self._send_toggle_and_await_status(ToggleItem.BLOWER)
+
+        def current() -> int:
+            return self._state.status.blower if self._state.status else 0
+
+        await self._toggle_until(
+            ToggleItem.BLOWER,
+            lambda: (
+                (current() != 0) == (speed != 0) if speeds == 1 else current() == speed
+            ),
+            current,
+        )
 
     async def set_heat_mode(self, mode: HeatMode) -> None:
         """Cycle the heating mode until it matches.
@@ -734,17 +697,94 @@ class SpaClient:
         """
         if mode is HeatMode.READY_IN_REST:
             raise ValueError("READY_IN_REST cannot be set, only observed")
-        for _ in range(TOGGLE_LIMIT):
-            if self._state.status and self._state.status.heat_mode is mode:
-                return
-            await self._send_toggle_and_await_status(ToggleItem.HEATING_MODE)
+
+        def current() -> HeatMode | None:
+            return self._state.status.heat_mode if self._state.status else None
+
+        await self._toggle_until(
+            ToggleItem.HEATING_MODE, lambda: current() is mode, current
+        )
 
     async def set_temperature_range(self, temperature_range: TemperatureRange) -> None:
-        for _ in range(TOGGLE_LIMIT):
-            status = self._state.status
-            if status and status.temperature_range is temperature_range:
-                return
-            await self._send_toggle_and_await_status(ToggleItem.TEMPERATURE_RANGE)
+        def current() -> TemperatureRange | None:
+            return self._state.status.temperature_range if self._state.status else None
+
+        await self._toggle_until(
+            ToggleItem.TEMPERATURE_RANGE, lambda: current() is temperature_range, current
+        )
+
+    async def _toggle_until(
+        self,
+        item: ToggleItem,
+        reached: Callable[[], bool],
+        observed: Callable[[], object],
+        *,
+        pending: bool | None = None,
+    ) -> bool:
+        """Toggle `item` until `reached`; False if it never got there.
+
+        The next toggle goes out only once the previous one was seen to land
+        or is known to be lost. That is remembered on the client, not in the
+        call: an automation can cancel a call right after its toggle went out,
+        and the next one must not judge a status that does not show it yet.
+
+        Calls for the same item run one after another, and only the newest
+        still running matters: an older one stops at its next check and
+        returns True, since there is nothing left for it to report. If the
+        newer one is cancelled before that, the older one carries on.
+
+        `pending` is what `pending_on` reports meanwhile.
+        """
+        call = _ToggleCall(pending)
+        calls = self._toggle_calls.setdefault(item, [])
+        calls.append(call)
+        if pending is not None:
+            self._notify()
+        try:
+            async with self._toggle_locks.setdefault(item, asyncio.Lock()):
+                return await self._step_toggles(
+                    item, reached, observed, lambda: calls[-1] is not call
+                )
+        finally:
+            calls.remove(call)
+            if pending is not None:
+                self._notify()
+
+    async def _step_toggles(
+        self,
+        item: ToggleItem,
+        reached: Callable[[], bool],
+        observed: Callable[[], object],
+        superseded: Callable[[], bool],
+    ) -> bool:
+        def settled() -> bool:
+            if not self.available:  # the state we know may be from before a gap
+                return False
+            if item not in self._toggle_sent:
+                return True
+            before, statuses, sent_at = self._toggle_sent[item]
+            return observed() != before or self._status_caught_up(statuses, sent_at)
+
+        toggles = timeouts = 0
+        while timeouts < TOGGLE_LIMIT:
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(
+                    self._await_status_where(settled), TOGGLE_CONFIRM_TIMEOUT
+                )
+            if superseded():
+                return True
+            if not settled():  # the bus fell silent: wait, do not toggle into it
+                timeouts += 1
+                continue
+            self._toggle_sent.pop(item, None)
+            if reached():
+                return True
+            if toggles == TOGGLE_LIMIT:
+                return False
+            toggles += 1
+            self._toggle_sent[item] = (observed(), self._status_count, time.monotonic())
+            await self._send(toggle(item))
+        return False
 
     @property
     def temperature_unit(self) -> TemperatureUnit:

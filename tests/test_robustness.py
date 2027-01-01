@@ -407,3 +407,156 @@ async def test_filter_changes_do_not_queue_up_on_a_silent_link(
         assert all(isinstance(result, TimeoutError) for result in results)
         # One call alone would try for 0.35 s.
         assert asyncio.get_running_loop().time() - started < 0.35
+
+
+# ── Toggles ───────────────────────────────────────────────────────────────────
+
+
+async def _cancelled(call: Callable[[], object], spa: FakeSpa) -> None:
+    """Run `call` until its first toggle is out, then cancel it."""
+    before = spa.toggles
+    task = asyncio.ensure_future(call())  # type: ignore[arg-type]
+    await _until(lambda: spa.toggles > before)
+    task.cancel()
+    with contextlib.suppress(asyncio.CancelledError):
+        await task
+
+
+async def _wait_then_cancel(call: Callable[[], object]) -> None:
+    task = asyncio.ensure_future(call())  # type: ignore[arg-type]
+    await asyncio.sleep(0)
+    task.cancel()
+    await asyncio.gather(task, return_exceptions=True)
+
+
+async def test_a_cancelled_light_press_is_not_sent_twice(status: bytes) -> None:
+    async with _running(spa := FakeSpa(status, lag=2)) as client:
+        await _cancelled(lambda: client.set_light(0, True), spa)
+        await client.set_light(0, True)
+        await asyncio.sleep(5 * BEAT)
+        assert spa.light
+        assert spa.toggles == 1
+
+
+async def test_off_after_a_cancelled_on_ends_off(status: bytes) -> None:
+    async with _running(spa := FakeSpa(status, lag=2)) as client:
+        await _cancelled(lambda: client.set_light(0, True), spa)
+        await client.set_light(0, False)
+        await asyncio.sleep(5 * BEAT)
+        assert not spa.light
+        assert not client.state.is_light_on(0)
+
+
+async def test_a_cancelled_pump_call_is_not_sent_twice(status: bytes) -> None:
+    async with _running(spa := FakeSpa(status, lag=2)) as client:
+        await _cancelled(lambda: client.set_pump(0, 1), spa)
+        await client.set_pump(0, 1)
+        await asyncio.sleep(5 * BEAT)
+        assert spa.pump
+        assert spa.toggles == 1
+
+
+async def test_a_lost_toggle_is_still_resent_by_the_next_call(status: bytes) -> None:
+    async with _running(spa := FakeSpa(status)) as client:
+        lost: list[bytes] = []
+
+        def lose_the_first(frame: bytes) -> bool:
+            if frame[3:5].hex() == "bf11" and not lost:
+                lost.append(frame)
+                return True
+            return False
+
+        spa.lose = lose_the_first
+        task = asyncio.create_task(client.set_light(0, True))
+        await _until(lambda: bool(lost))
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        await client.set_light(0, True)
+        assert spa.light
+        assert spa.toggles == 1
+
+
+async def test_cancelling_the_newer_call_leaves_the_older_one_in_charge(
+    status: bytes,
+) -> None:
+    async with _running(spa := FakeSpa(status, lag=1)) as client:
+        lost: list[bytes] = []
+
+        def lose_the_first(frame: bytes) -> bool:
+            if frame[3:5].hex() == "bf11" and not lost:
+                lost.append(frame)
+                return True
+            return False
+
+        spa.lose = lose_the_first
+        older = asyncio.create_task(client.set_light(0, True))
+        await _until(lambda: bool(lost))
+        await _wait_then_cancel(lambda: client.set_light(0, False))
+        assert client.pending_on(ToggleItem.LIGHT_1) is True
+        await older
+        assert spa.light
+        assert client.pending_on(ToggleItem.LIGHT_1) is None
+
+
+async def test_a_toggle_survives_a_reconnect(
+    status: bytes, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The link drops right after the toggle: it must not be sent again."""
+    monkeypatch.setattr(client_module, "MONITOR_INTERVAL", 0.01)
+    monkeypatch.setattr(client_module, "INITIAL_BACKOFF", 0.02)
+    async with _running(spa := FakeSpa(status)) as client:
+        call = asyncio.create_task(client.set_light(0, True))
+        await _until(lambda: spa.toggles > 0)
+        await spa.close()
+        await call
+        assert spa.connects == 2
+        assert spa.light
+        assert spa.toggles == 1
+
+
+@pytest.mark.usefixtures("fast_monitor")
+async def test_no_toggle_on_a_state_from_before_an_outage(status: bytes) -> None:
+    """Someone switched the light on at the panel while the link was down."""
+    async with _running(spa := FakeSpa(status)) as client:
+        spa.reports = False
+        await spa.close()
+        spa.light = True
+        await _until(lambda: spa.connects == 2 and spa.connected)
+        await asyncio.sleep(3 * BEAT)
+        assert not client.state.is_light_on(0)
+        call = asyncio.create_task(client.set_light(0, True))
+        await asyncio.sleep(3 * BEAT)
+        spa.reports = True
+        await call
+        assert spa.light
+        assert spa.toggles == 0
+
+
+async def test_a_silent_bus_does_not_block_a_switch_for_longer_than_before(
+    status: bytes,
+) -> None:
+    async with _running(spa := FakeSpa(status)) as client:
+        spa.silent = True
+        started = asyncio.get_running_loop().time()
+        await client.set_light(0, True)
+        # Four waits of 0.1 s, with room for a coarse timer.
+        assert asyncio.get_running_loop().time() - started < 0.6
+        assert spa.toggles == 1
+
+
+async def test_hold_is_not_resent_to_a_spa_that_restarted(status: bytes) -> None:
+    async with _running(spa := FakeSpa(status)) as client:
+        sent: list[bytes] = []
+
+        def restart(frame: bytes) -> bool:
+            if frame[3:5].hex() == "bf11":
+                sent.append(frame)
+                spa.mode = SpaMode.INITIALIZING
+                return True
+            return False
+
+        spa.lose = restart
+        with pytest.raises(ValueError, match="cannot be switched"):
+            await client.set_hold(True)
+        assert len(sent) == 1
+        assert client.pending_on(ToggleItem.HOLD) is None
