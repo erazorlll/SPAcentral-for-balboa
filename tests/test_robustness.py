@@ -11,7 +11,7 @@ import balboa.client as client_module
 import pytest
 from balboa import FrameReader, SpaClient, StatusUpdate, ToggleItem, parse_frame
 from balboa.const import SpaMode
-from balboa.framing import build_frame
+from balboa.framing import build_frame, checksum
 from balboa.messages import ControlConfiguration2, FaultLogEntry, FilterCycles
 from balboa.state import SpaState
 from balboa.transport import TcpTransport, Transport
@@ -640,3 +640,21 @@ def test_the_second_light_is_found(lights: int, expected: tuple[bool, bool]) -> 
     message = parse_frame(build_frame(0x0A, b"\xbf\x2e", data))
     assert isinstance(message, ControlConfiguration2)
     assert message.lights == expected
+
+
+# ── Checksum ──────────────────────────────────────────────────────────────────
+
+
+def test_the_checksum_table_matches_the_definition() -> None:
+    def bit_by_bit(data: bytes) -> int:
+        crc = 0x02
+        for byte in data:
+            crc ^= byte
+            for _ in range(8):
+                crc = ((crc << 1) ^ 0x07 if crc & 0x80 else crc << 1) & 0xFF
+        return crc ^ 0x02
+
+    for first in range(256):
+        for second in range(256):
+            data = bytes((first, second))
+            assert checksum(data) == bit_by_bit(data)
