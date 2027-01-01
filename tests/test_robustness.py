@@ -12,7 +12,8 @@ import pytest
 from balboa import FrameReader, SpaClient, StatusUpdate, ToggleItem, parse_frame
 from balboa.const import SpaMode
 from balboa.framing import build_frame
-from balboa.messages import FilterCycles
+from balboa.messages import FaultLogEntry, FilterCycles
+from balboa.state import SpaState
 from balboa.transport import TcpTransport, Transport
 
 BEAT = 0.01
@@ -588,3 +589,39 @@ async def test_going_back_to_the_old_target_before_it_changed(
         assert client.pending_target_temperature is None
         await asyncio.sleep(6 * BEAT)
         assert spa.target == before
+
+
+# ── Fault log ─────────────────────────────────────────────────────────────────
+
+
+def _log(count: int, stored: list[tuple[int, int]]) -> SpaState:
+    """A full sweep over a log holding `stored` (code, days ago), oldest first."""
+    state = SpaState()
+    for entry in range(24):
+        code, days = stored[entry % len(stored)]
+        frame = build_frame(
+            0x0A, b"\xbf\x28", bytes([count, entry, code, days, 12, 0, 0, 0, 0, 0])
+        )
+        message = parse_frame(frame)
+        assert isinstance(message, FaultLogEntry)
+        state = state.with_fault(message)
+    return state
+
+
+@pytest.mark.parametrize("flag", [0, 0x80])
+@pytest.mark.parametrize("stored", [1, 5, 23, 24])
+def test_the_newest_fault_of_a_day_wins(stored: int, flag: int) -> None:
+    faults = [(16 + i, 0) for i in range(stored)]
+    latest = _log(flag | stored, faults).latest_fault
+    assert latest is not None
+    assert latest.code == faults[-1][0]
+
+
+def test_the_captured_log_starts_over_after_24_entries() -> None:
+    """What `_log_position` relies on, straight from the capture."""
+    capture = (FIXTURES / "spa2_faultsweep.bin").read_bytes()
+    messages = map(parse_frame, FrameReader().feed(capture))
+    faults = {m.entry: m for m in messages if isinstance(m, FaultLogEntry)}
+    assert faults[0].counter & 0x7F == 24
+    assert faults[24].raw[7:-2] == faults[0].raw[7:-2] != faults[23].raw[7:-2]
+    assert faults[25].raw[7:-2] == faults[1].raw[7:-2]
