@@ -12,6 +12,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import pytest
+from ha_common import MockConfigEntry
 from homeassistant.components.climate import (
     ATTR_HVAC_ACTION,
     ATTR_PRESET_MODE,
@@ -41,7 +42,6 @@ from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.event import async_track_state_change_event
-from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components.spacentral_for_balboa.balboa import (
     water_temperature as water_module,
@@ -184,8 +184,8 @@ async def test_only_fitted_hardware_becomes_entities(hass: HomeAssistant, spa) -
 
 async def test_device_is_named_and_identified(hass: HomeAssistant, spa) -> None:
     entry, _ = spa
-    device = dr.async_get(hass).async_get_device(identifiers={(DOMAIN, entry.entry_id)})
-    assert device is not None
+    (device,) = dr.async_entries_for_config_entry(dr.async_get(hass), entry.entry_id)
+    assert device.identifiers == {(DOMAIN, entry.entry_id)}
     assert device.name == "Whirlpool"
     assert device.model == "BP6013G3"
     assert device.manufacturer == "Balboa Water Group"
