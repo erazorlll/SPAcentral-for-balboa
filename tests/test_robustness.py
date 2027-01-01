@@ -560,3 +560,31 @@ async def test_hold_is_not_resent_to_a_spa_that_restarted(status: bytes) -> None
             await client.set_hold(True)
         assert len(sent) == 1
         assert client.pending_on(ToggleItem.HOLD) is None
+
+
+# ── Target temperature ────────────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize("lose_the_last", [False, True])
+async def test_going_back_to_the_old_target_before_it_changed(
+    status: bytes, lose_the_last: bool
+) -> None:
+    """Up and down again within the status lag: the last request must win,
+    although the status shows that value all along."""
+    async with _running(spa := FakeSpa(status, lag=3)) as client:
+        before = spa.target
+        writes: list[bytes] = []
+
+        def lose(frame: bytes) -> bool:
+            if frame[3:5].hex() == "bf20":
+                writes.append(frame)
+            return lose_the_last and len(writes) == 2
+
+        spa.lose = lose
+        up = asyncio.create_task(client.set_target_temperature(before / 2 + 0.5))
+        await _until(lambda: len(writes) == 1)
+        await client.set_target_temperature(before / 2)
+        await up
+        assert client.pending_target_temperature is None
+        await asyncio.sleep(6 * BEAT)
+        assert spa.target == before

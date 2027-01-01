@@ -164,6 +164,8 @@ class SpaClient:
 
         self._pending_target_temperature: float | None = None
         self._target_write_generation = 0
+        #: Per raw target, the status count and time of its last write.
+        self._target_writes: dict[int, tuple[int, float]] = {}
 
         # Clearing reminders: see `clear_notification`.
         self._clear_lock = asyncio.Lock()
@@ -351,6 +353,10 @@ class SpaClient:
         number and bails out as soon as a newer call has started -- only the
         final requested value matters, so there is nothing for the older
         calls left to confirm.
+
+        An older call's write may still be on its way, though. Going back to
+        the value the status still shows must not count as done then: the
+        older write would land afterwards and stay.
         """
         self._target_write_generation += 1
         generation = self._target_write_generation
@@ -360,19 +366,35 @@ class SpaClient:
         unit = self.temperature_unit
         divisor = CELSIUS_DIVISOR if unit is TemperatureUnit.CELSIUS else 1.0
         raw = round(temperature * divisor)
+
+        def done() -> bool:
+            return self._target_write_generation != generation or (
+                self.available
+                and self._target_temperature_raw(divisor) == raw
+                and all(
+                    self._status_caught_up(*sent)
+                    for value, sent in self._target_writes.items()
+                    if value != raw
+                )
+            )
+
         try:
             for _ in range(TOGGLE_LIMIT):
-                if self._target_write_generation != generation:
+                if done():
                     return
-                if self._target_temperature_raw(divisor) == raw:
-                    return
-                sent_at = time.monotonic()
+                self._target_writes[raw] = (self._status_count, time.monotonic())
                 await self._send(set_temperature(temperature, unit))
                 with contextlib.suppress(TimeoutError):
                     await asyncio.wait_for(
-                        self._await_status_since(sent_at), TOGGLE_CONFIRM_TIMEOUT
+                        self._await_status_where(
+                            lambda: (
+                                done()
+                                or self._status_caught_up(*self._target_writes[raw])
+                            )
+                        ),
+                        TOGGLE_CONFIRM_TIMEOUT,
                     )
-            if self._target_write_generation == generation:
+            if not done():
                 _LOGGER.warning(
                     "%s: target temperature write not confirmed after %d attempts",
                     self.description,
