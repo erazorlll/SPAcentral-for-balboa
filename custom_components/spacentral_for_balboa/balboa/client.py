@@ -97,7 +97,7 @@ REQUEST_INTERVAL = 0.2
 #: as `TOGGLE_CONFIRM_TIMEOUT`; a separate constant because it is a different
 #: message, not because the bus behaves differently for it.
 FILTER_CYCLES_CONFIRM_TIMEOUT = 2.5
-FILTER_CYCLES_WRITE_RETRIES = 3
+FILTER_CYCLES_ATTEMPTS = 6
 #: `set_time` is a bare command with no protocol acknowledgement, so a frame
 #: lost to a bus collision left the spa clock untouched until the next
 #: scheduled sync a full hour later -- reported as a time sync that "doesn't
@@ -149,6 +149,8 @@ class SpaClient:
         self._last_fault_request: float = 0.0
         self.unknown_messages = 0
         self.link_opened = False
+        self._filter_cycles_lock = asyncio.Lock()
+        self._filter_cycles_written_at = float("-inf")
         self._water = WaterTemperatureTracker()
 
         self._pending_target_temperature: float | None = None
@@ -436,35 +438,53 @@ class SpaClient:
             await self._send(request_fault_log(entry))
             await asyncio.sleep(REQUEST_INTERVAL)
 
-    async def set_filter_cycles(self, cycles: FilterCycles) -> None:
-        """Write both filter cycles, then confirm the controller actually applied them.
+    async def change_filter_cycles(
+        self, change: Callable[[FilterCycles], FilterCycles]
+    ) -> None:
+        """Apply `change` to the filter cycles the controller has right now.
 
-        Retries like `set_pump`/`set_blower` retry a toggle: the write or its
-        confirmation request (or the controller's answer) can be lost to a bus
-        collision, and a lost confirmation used to leave `self._state.
-        filter_cycles` stale forever with nothing to notice or retry it (see
-        `FILTER_CYCLES_CONFIRM_TIMEOUT`). Symptom on hardware: changing a
-        filter cycle's start time back to whatever Home Assistant still
-        displayed appeared to do nothing, because Home Assistant had never
-        seen the value move away from it in the first place.
+        Every write carries both cycles, so it has to start from what the
+        controller stores, not from what we last saw: a change made meanwhile,
+        here or at the panel, would be written back to its old value. `change`
+        may run several times and must give the same result each time.
+
+        Raises TimeoutError if the controller never confirmed the change, and
+        at once while the spa is silent, so that calls do not queue up behind
+        the lock.
         """
-        for _ in range(FILTER_CYCLES_WRITE_RETRIES):
-            self._filter_cycles_event.clear()
-            await self._send(set_filter_cycles(cycles))
-            await asyncio.sleep(REQUEST_INTERVAL)
-            await self._send(request_control_configuration(3))
-            with contextlib.suppress(TimeoutError):
-                await asyncio.wait_for(
-                    self._filter_cycles_event.wait(), FILTER_CYCLES_CONFIRM_TIMEOUT
-                )
-            current = self._state.filter_cycles
-            if current is not None and _filter_cycles_confirmed(cycles, current):
-                return
-        _LOGGER.warning(
-            "%s: filter cycle write not confirmed after %d attempts",
-            self.description,
-            FILTER_CYCLES_WRITE_RETRIES,
-        )
+        async with self._filter_cycles_lock:
+            for _ in range(FILTER_CYCLES_ATTEMPTS):
+                if not self.available:
+                    raise TimeoutError("the spa is not answering")
+                current = await self._read_filter_cycles()
+                if current is None:
+                    continue
+                wanted = change(current)
+                if _filter_cycles_confirmed(wanted, current):
+                    return
+                self._filter_cycles_written_at = time.monotonic()
+                await self._send(set_filter_cycles(wanted))
+            current = await self._read_filter_cycles()
+            if current is None or not _filter_cycles_confirmed(change(current), current):
+                raise TimeoutError("filter cycle change not confirmed")
+
+    async def _read_filter_cycles(self) -> FilterCycles | None:
+        """Ask for the filter cycles; None if no answer came.
+
+        Not right after a write, not even one of a call cancelled since: some
+        adapters return what they send, and a write looks like an answer.
+        """
+        since_write = time.monotonic() - self._filter_cycles_written_at
+        await asyncio.sleep(max(0.0, REQUEST_INTERVAL - since_write))
+        self._filter_cycles_event.clear()
+        await self._send(request_control_configuration(3))
+        try:
+            await asyncio.wait_for(
+                self._filter_cycles_event.wait(), FILTER_CYCLES_CONFIRM_TIMEOUT
+            )
+        except TimeoutError:
+            return None
+        return self._state.filter_cycles
 
     async def toggle_item(self, item: ToggleItem) -> None:
         await self._send(toggle(item))

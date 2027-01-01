@@ -233,6 +233,8 @@ async def test_set_filter_cycles_retries_after_a_lost_confirmation(
     the second attempt recovers it.
     """
     monkeypatch.setattr(client_module, "FILTER_CYCLES_CONFIRM_TIMEOUT", 0.02)
+    # The transport sends no status after the handshake.
+    monkeypatch.setattr(client_module, "STALE_AFTER", 60.0)
 
     transport = FakeTransport(handshake_frames)
     client = SpaClient(transport)
@@ -242,25 +244,29 @@ async def test_set_filter_cycles_retries_after_a_lost_confirmation(
         await asyncio.sleep(0.05)
         current = client.state.filter_cycles
         assert current is not None
-        new_cycles = current.with_start(2, 20, 0)
 
-        echoes_sent = 0
+        def written(kind: str) -> list[bytes]:
+            return [f for f in transport.written if f[3:5].hex() == kind]
 
-        async def _ignore_the_first_attempt_then_echo() -> None:
-            nonlocal echoes_sent
+        async def _lose_the_first_confirmation() -> None:
+            answered = len(written("bf22"))
+            lost = False
             while True:
                 await asyncio.sleep(0.002)
-                writes = [f for f in transport.written if f[3:5].hex() == "bf23"]
-                if len(writes) >= 2:  # the retry, not the first (lost) attempt
-                    echoes_sent += 1
-                    transport.push(writes[-1])
-                    return
+                if len(written("bf22")) == answered:
+                    continue
+                answered = len(written("bf22"))
+                writes = written("bf23")
+                if writes and not lost:
+                    lost = True
+                    continue
+                transport.push(writes[-1] if writes else current.raw)
 
-        await asyncio.gather(
-            client.set_filter_cycles(new_cycles), _ignore_the_first_attempt_then_echo()
-        )
+        answers = asyncio.create_task(_lose_the_first_confirmation())
+        await client.change_filter_cycles(lambda cycles: cycles.with_start(2, 20, 0))
+        answers.cancel()
 
-        assert echoes_sent == 1, "the retry must have happened exactly once"
+        assert len(written("bf23")) == 1, "it had landed, so reading again is enough"
         assert client.state.filter_cycles is not None
         assert client.state.filter_cycles.start(2) == (20, 0)
     finally:

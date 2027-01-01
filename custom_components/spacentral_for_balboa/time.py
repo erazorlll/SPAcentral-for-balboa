@@ -45,9 +45,6 @@ class BalboaFilterCycleStart(BalboaEntity, TimeEntity):
         return dt_time(*cycles.start(self._cycle))
 
     async def async_set_value(self, value: dt_time) -> None:
-        cycles = self.spa.filter_cycles
-        if cycles is None:
-            return
-        await self._client.set_filter_cycles(
-            cycles.with_start(self._cycle, value.hour, value.minute)
+        await self._change_filter_cycles(
+            lambda cycles: cycles.with_start(self._cycle, value.hour, value.minute)
         )

@@ -53,8 +53,7 @@ class BalboaFilterCycleDuration(BalboaEntity, NumberEntity):
         return float(cycles.duration(self._cycle))
 
     async def async_set_native_value(self, value: float) -> None:
-        cycles = self.spa.filter_cycles
-        if cycles is None:
-            return
         minutes = max(0, min(MAX_MINUTES, int(value)))
-        await self._client.set_filter_cycles(cycles.with_duration(self._cycle, minutes))
+        await self._change_filter_cycles(
+            lambda cycles: cycles.with_duration(self._cycle, minutes)
+        )

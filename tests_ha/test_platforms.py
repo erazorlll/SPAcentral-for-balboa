@@ -94,8 +94,11 @@ class ReplayTransport(Transport):
     def __init__(self, frames: list[bytes]) -> None:
         self.description = "replay"
         self._queue: asyncio.Queue[bytes] = asyncio.Queue()
+        self._cycles: bytes | None = None
         for frame in frames:
             self._queue.put_nowait(frame)
+            if frame[3:5].hex() == "bf23":
+                self._cycles = frame
         self.written: list[bytes] = []
         self._connected = False
 
@@ -118,9 +121,11 @@ class ReplayTransport(Transport):
             # valid confirmation. Echo it immediately: without this, every
             # filter-cycle change would sit through the client's full
             # confirmation-retry timeout (client.FILTER_CYCLES_CONFIRM_TIMEOUT
-            # x FILTER_CYCLES_WRITE_RETRIES) because this fake transport never
+            # x FILTER_CYCLES_ATTEMPTS) because this fake transport never
             # answers anything on its own.
-            self._queue.put_nowait(data)
+            self._cycles = data
+        if data[3:6].hex() == "bf2201" and self._cycles:
+            self._queue.put_nowait(self._cycles)
 
     def feed(self, frame: bytes) -> None:
         self._queue.put_nowait(frame)
@@ -1051,3 +1056,25 @@ async def test_a_cancelled_setup_leaves_nothing_running(hass: HomeAssistant) -> 
         await asyncio.gather(setup, return_exceptions=True)
     assert not transport.connected
     assert not {t for t in asyncio.all_tasks() - before if not t.done()}
+
+
+async def test_an_unconfirmed_filter_change_is_reported(hass: HomeAssistant, spa) -> None:
+    """The controller ignores the write: the user must hear about it."""
+    _, transport = spa
+    answer = transport.write
+
+    async def ignore_filter_writes(data: bytes) -> None:
+        if data[3:5].hex() != "bf23":
+            await answer(data)
+
+    with (
+        patch.object(transport, "write", ignore_filter_writes),
+        pytest.raises(HomeAssistantError),
+    ):
+        await hass.services.async_call(
+            "time",
+            "set_value",
+            {ATTR_ENTITY_ID: "time.whirlpool_filter_cycle_1_start", "time": "09:30:00"},
+            blocking=True,
+        )
+    assert hass.states.get("time.whirlpool_filter_cycle_1_start").state == "08:00:00"

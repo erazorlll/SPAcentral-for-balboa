@@ -12,6 +12,7 @@ import pytest
 from balboa import FrameReader, SpaClient, StatusUpdate, ToggleItem, parse_frame
 from balboa.const import SpaMode
 from balboa.framing import build_frame
+from balboa.messages import FilterCycles
 from balboa.transport import TcpTransport, Transport
 
 BEAT = 0.01
@@ -298,3 +299,111 @@ async def test_cancelling_a_hanging_close_is_not_swallowed() -> None:
     with pytest.raises(asyncio.CancelledError):
         await task
     assert not transport.connected
+
+
+# ── Filter cycles ─────────────────────────────────────────────────────────────
+
+
+def _longer(cycles: FilterCycles) -> FilterCycles:
+    return cycles.with_duration(1, 120)
+
+
+async def test_an_unconfirmed_filter_change_is_an_error(status: bytes) -> None:
+    async with _running(spa := FakeSpa(status)) as client:
+        spa.lose = lambda frame: frame[3:5].hex() == "bf23"
+        with pytest.raises(TimeoutError):
+            await client.change_filter_cycles(_longer)
+
+
+async def test_an_adapter_echo_is_not_a_confirmation(status: bytes) -> None:
+    """Some RS-485 adapters return what they send. A write looks exactly like
+    the controller's answer, so a lost one must not pass for confirmed."""
+    async with _running(spa := FakeSpa(status)) as client:
+        spa.echo = True
+        writes: list[bytes] = []
+
+        def lose_the_first_write(frame: bytes) -> bool:
+            if frame[3:5].hex() == "bf23":
+                writes.append(frame)
+                return len(writes) == 1
+            return False
+
+        spa.lose = lose_the_first_write
+        await client.change_filter_cycles(_longer)
+        assert spa.cycles[2] == 2
+
+
+async def test_the_echo_of_a_cancelled_write_is_not_an_answer(
+    status: bytes, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async with _running(spa := FakeSpa(status)) as client:
+        monkeypatch.setattr(client_module, "REQUEST_INTERVAL", 0.08)
+        monkeypatch.setattr(client_module, "FILTER_CYCLES_CONFIRM_TIMEOUT", 0.4)
+        writes: list[bytes] = []
+
+        def lose_the_first_write(frame: bytes) -> bool:
+            if frame[3:5].hex() != "bf23":
+                return False
+            writes.append(frame)
+            if len(writes) == 1:  # the adapter returns it a moment later
+                asyncio.get_running_loop().call_later(0.02, spa._emit, frame)
+                return True
+            return False
+
+        spa.lose = lose_the_first_write
+        spa.answer_delay = 0.15  # later than the echo
+        call = asyncio.create_task(client.change_filter_cycles(_longer))
+        await _until(lambda: bool(writes))
+        call.cancel()
+        await asyncio.gather(call, return_exceptions=True)
+        await client.change_filter_cycles(_longer)
+        assert spa.cycles[2] == 2
+
+
+async def test_answers_later_than_the_timeout_still_converge(status: bytes) -> None:
+    async with _running(spa := FakeSpa(status)) as client:
+        spa.answer_delay = 0.07  # the timeout is 0.05
+        await asyncio.gather(
+            client.change_filter_cycles(_longer),
+            client.change_filter_cycles(lambda c: c.with_start(2, 22, 0)),
+        )
+        assert spa.cycles[2] == 2
+        assert spa.cycles[4] & 0x7F == 22
+
+
+async def test_a_cancelled_filter_change_releases_the_lock(status: bytes) -> None:
+    async with _running(spa := FakeSpa(status)) as client:
+        spa.answer_delay = 0.02
+        task = asyncio.create_task(client.change_filter_cycles(_longer))
+        await asyncio.sleep(0.005)
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        async with asyncio.timeout(1):
+            await client.change_filter_cycles(lambda c: c.with_start(2, 22, 0))
+        assert spa.cycles[4] & 0x7F == 22
+
+
+async def test_filter_changes_fail_at_once_without_a_link(status: bytes) -> None:
+    async with _running(spa := FakeSpa(status)) as client:
+        spa.accepts = False
+        await spa.close()
+        async with asyncio.timeout(0.04):  # less than a single lost answer takes
+            for _ in range(5):
+                with pytest.raises(TimeoutError, match="not answering"):
+                    await client.change_filter_cycles(_longer)
+
+
+async def test_filter_changes_do_not_queue_up_on_a_silent_link(
+    status: bytes, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(client_module, "STALE_AFTER", 0.1)
+    async with _running(spa := FakeSpa(status)) as client:
+        spa.silent = True
+        started = asyncio.get_running_loop().time()
+        results = await asyncio.gather(
+            *(client.change_filter_cycles(_longer) for _ in range(5)),
+            return_exceptions=True,
+        )
+        assert all(isinstance(result, TimeoutError) for result in results)
+        # One call alone would try for 0.35 s.
+        assert asyncio.get_running_loop().time() - started < 0.35
