@@ -382,17 +382,16 @@ async def test_set_filter_cycles_writes_and_confirms(
         await asyncio.sleep(0.05)
         current = client.state.filter_cycles
         assert current is not None
-        new_cycles = current.with_start(2, 20, 0)
 
-        async def _echo_the_write() -> None:
+        async def _answer_reads() -> None:
             while True:
                 writes = [f for f in transport.written if f[3:5].hex() == "bf23"]
-                if writes:
-                    transport.push(writes[-1])
-                    return
+                transport.push(writes[-1] if writes else current.raw)
                 await asyncio.sleep(0.002)
 
-        await asyncio.gather(client.set_filter_cycles(new_cycles), _echo_the_write())
+        answers = asyncio.create_task(_answer_reads())
+        await client.change_filter_cycles(lambda cycles: cycles.with_start(2, 20, 0))
+        answers.cancel()
 
         assert client.state.filter_cycles is not None
         assert client.state.filter_cycles.start(2) == (20, 0)

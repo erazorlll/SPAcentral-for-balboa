@@ -221,9 +221,8 @@ class FaultLogEntry(Message):
     and water temperature exactly.
     """
 
-    #: A lifetime counter, not the number of stored entries: a controller with
-    #: a 24-entry log reported 152 here. Kept under a name that does not claim
-    #: more than was measured.
+    #: As sent. The low seven bits look like the number of stored entries; two
+    #: controllers sent 0x98, 24 entries plus bit 7, whose meaning is unknown.
     counter: int
     entry: int
     code: int
@@ -418,7 +417,7 @@ def _parse_control_configuration_2(channel: int, raw: bytes, data: bytes) -> Mes
             data[1] & 0x03,
             (data[1] >> 6) & 0x03,
         ),
-        lights=(bool(data[2] & 0x03), bool((data[2] >> 6) & 0x03)),
+        lights=(bool(data[2] & 0x03), bool(data[2] & 0xCC)),
         blower_speeds=data[3] & 0x03,
         # Bit 7 only; bits 4-6 are not part of the circ-pump flag, and a
         # controller setting bit 6 must not be reported as having one.

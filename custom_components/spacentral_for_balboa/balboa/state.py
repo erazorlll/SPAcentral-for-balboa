@@ -4,7 +4,13 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 
-from .const import FAULT_AGE_UNKNOWN, MAX_AUX, MAX_LIGHTS, MAX_PUMPS
+from .const import (
+    FAULT_AGE_UNKNOWN,
+    MAX_AUX,
+    MAX_FAULT_LOG_ENTRIES,
+    MAX_LIGHTS,
+    MAX_PUMPS,
+)
 from .messages import (
     ControlConfiguration,
     ControlConfiguration2,
@@ -15,6 +21,18 @@ from .messages import (
 from .water_temperature import WaterTemperature
 
 __all__ = ["SpaState", "manual_hardware"]
+
+
+def _log_position(fault: FaultLogEntry) -> int:
+    """Where the entry sits in the log, oldest first.
+
+    Entry numbers past the end start over, so on a short log entry 23 can be a
+    copy of an older one. Both captured controllers send 0x98 as the count and
+    one of them was seen to start over at 24, so bit 7 is not part of it.
+    """
+    count = fault.counter & 0x7F
+    stored = min(count, MAX_FAULT_LOG_ENTRIES) or MAX_FAULT_LOG_ENTRIES
+    return fault.entry % stored
 
 
 def manual_hardware(
@@ -187,8 +205,8 @@ class SpaState:
             return None
         dated = [f for f in self.fault_log if f.days_ago != FAULT_AGE_UNKNOWN]
         if dated:
-            return min(dated, key=lambda f: f.days_ago)
-        return max(self.fault_log, key=lambda f: f.entry)
+            return min(dated, key=lambda f: (f.days_ago, -_log_position(f)))
+        return max(self.fault_log, key=_log_position)
 
     def with_fault(self, fault: FaultLogEntry) -> SpaState:
         """Add or replace one entry, keeping the log ordered by index."""

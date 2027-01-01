@@ -23,16 +23,20 @@ from .const import (
 __all__ = ["FrameReader", "build_frame", "checksum"]
 
 
+def _crc_of_byte(crc: int) -> int:
+    for _ in range(8):
+        crc = ((crc << 1) ^ (CRC_POLYNOMIAL if crc & 0x80 else 0)) & 0xFF
+    return crc
+
+
+_CRC_TABLE = bytes(_crc_of_byte(value) for value in range(256))
+
+
 def checksum(data: bytes) -> int:
     """CRC-8 as used by Balboa: poly 0x07, init 0x02, final XOR 0x02."""
     crc = CRC_INIT
     for byte in data:
-        crc ^= byte
-        for _ in range(8):
-            if crc & 0x80:
-                crc = ((crc << 1) ^ CRC_POLYNOMIAL) & 0xFF
-            else:
-                crc = (crc << 1) & 0xFF
+        crc = _CRC_TABLE[crc ^ byte]
     return crc ^ CRC_FINAL_XOR
 
 

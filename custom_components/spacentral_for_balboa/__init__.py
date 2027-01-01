@@ -84,7 +84,12 @@ async def async_setup_entry(hass: HomeAssistant, entry: SpaConfigEntry) -> bool:
     """Set up one spa from a config entry."""
     client = SpaClient(build_transport(dict(entry.data)))
 
-    if not await client.connect():
+    try:
+        connected = await client.connect()
+    except BaseException:  # cancelled: do not leave the background tasks behind
+        await client.disconnect()
+        raise
+    if not connected:
         await client.disconnect()
         raise ConfigEntryNotReady(f"no usable response from {client.description}")
 

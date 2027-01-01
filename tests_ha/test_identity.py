@@ -9,9 +9,9 @@ them collide.
 from __future__ import annotations
 
 import pytest
+from ha_common import MockConfigEntry
 from homeassistant.const import CONF_HOST, CONF_MAC, CONF_PORT
 from homeassistant.core import HomeAssistant
-from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components.spacentral_for_balboa.const import (
     CONF_CONNECTION,

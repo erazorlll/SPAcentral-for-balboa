@@ -25,15 +25,25 @@ jobs:
 
   test:
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Home Assistant needs Python 3.14 since 2026.3, so 3.13 gets the
+          # last release before that and 3.14 the current one.
+          - python: "3.13"
+            harness: pytest-homeassistant-custom-component
+          - python: "3.14"
+            harness: pytest-homeassistant
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.13"
+          python-version: ${{ matrix.python }}
       - name: Install
         run: |
           pip install pytest pytest-asyncio pytest-cov
-          pip install homeassistant pytest-homeassistant-custom-component
+          pip install homeassistant ${{ matrix.harness }}
       - name: Protocol library
         # The Home Assistant plugin installs autouse fixtures that assume a
         # running HA loop, so it is kept out of this run.
@@ -41,4 +51,5 @@ jobs:
           pytest tests -p no:homeassistant
           --cov=balboa --cov-report=term-missing --cov-fail-under=90
       - name: Integration
-        run: pytest tests_ha
+        # Home Assistant has to alias httpx before respx imports it.
+        run: pytest tests_ha -p no:respx

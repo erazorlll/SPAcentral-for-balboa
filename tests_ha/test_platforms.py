@@ -12,6 +12,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import pytest
+from ha_common import MockConfigEntry
 from homeassistant.components.climate import (
     ATTR_HVAC_ACTION,
     ATTR_PRESET_MODE,
@@ -41,8 +42,8 @@ from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.event import async_track_state_change_event
-from pytest_homeassistant_custom_component.common import MockConfigEntry
 
+from custom_components.spacentral_for_balboa import async_setup_entry
 from custom_components.spacentral_for_balboa.balboa import (
     water_temperature as water_module,
 )
@@ -58,6 +59,7 @@ from custom_components.spacentral_for_balboa.balboa.messages import (
     parse_frame,
 )
 from custom_components.spacentral_for_balboa.balboa.transport import Transport
+from custom_components.spacentral_for_balboa.climate import BalboaClimate
 from custom_components.spacentral_for_balboa.const import (
     CONF_CONNECTION,
     CONF_IDENTITY_SOURCE,
@@ -92,8 +94,11 @@ class ReplayTransport(Transport):
     def __init__(self, frames: list[bytes]) -> None:
         self.description = "replay"
         self._queue: asyncio.Queue[bytes] = asyncio.Queue()
+        self._cycles: bytes | None = None
         for frame in frames:
             self._queue.put_nowait(frame)
+            if frame[3:5].hex() == "bf23":
+                self._cycles = frame
         self.written: list[bytes] = []
         self._connected = False
 
@@ -116,9 +121,11 @@ class ReplayTransport(Transport):
             # valid confirmation. Echo it immediately: without this, every
             # filter-cycle change would sit through the client's full
             # confirmation-retry timeout (client.FILTER_CYCLES_CONFIRM_TIMEOUT
-            # x FILTER_CYCLES_WRITE_RETRIES) because this fake transport never
+            # x FILTER_CYCLES_ATTEMPTS) because this fake transport never
             # answers anything on its own.
-            self._queue.put_nowait(data)
+            self._cycles = data
+        if data[3:6].hex() == "bf2201" and self._cycles:
+            self._queue.put_nowait(self._cycles)
 
     def feed(self, frame: bytes) -> None:
         self._queue.put_nowait(frame)
@@ -184,8 +191,8 @@ async def test_only_fitted_hardware_becomes_entities(hass: HomeAssistant, spa) -
 
 async def test_device_is_named_and_identified(hass: HomeAssistant, spa) -> None:
     entry, _ = spa
-    device = dr.async_get(hass).async_get_device(identifiers={(DOMAIN, entry.entry_id)})
-    assert device is not None
+    (device,) = dr.async_entries_for_config_entry(dr.async_get(hass), entry.entry_id)
+    assert device.identifiers == {(DOMAIN, entry.entry_id)}
     assert device.name == "Whirlpool"
     assert device.model == "BP6013G3"
     assert device.manufacturer == "Balboa Water Group"
@@ -1023,3 +1030,51 @@ async def test_last_fault_sensor_exists_without_data(hass: HomeAssistant, spa) -
 async def test_last_fault_is_requested_during_setup(hass: HomeAssistant, spa) -> None:
     _, transport = spa
     assert any(f.hex() == "7e080abf222000001c7e" for f in transport.written)
+
+
+def test_climate_provides_the_native_names() -> None:
+    """Home Assistant drops the old names in 2027.11."""
+    assert {
+        "native_temperature_unit",
+        "native_current_temperature",
+        "native_target_temperature",
+    } <= vars(BalboaClimate).keys()
+
+
+async def test_a_cancelled_setup_leaves_nothing_running(hass: HomeAssistant) -> None:
+    transport = ReplayTransport([])
+    entry = MockConfigEntry(domain=DOMAIN, data={CONF_CONNECTION: CONNECTION_GATEWAY})
+    before = asyncio.all_tasks()
+    with patch(
+        "custom_components.spacentral_for_balboa.build_transport",
+        return_value=transport,
+    ):
+        setup = asyncio.create_task(async_setup_entry(hass, entry))
+        await asyncio.sleep(0.05)
+        assert transport.connected
+        setup.cancel()
+        await asyncio.gather(setup, return_exceptions=True)
+    assert not transport.connected
+    assert not {t for t in asyncio.all_tasks() - before if not t.done()}
+
+
+async def test_an_unconfirmed_filter_change_is_reported(hass: HomeAssistant, spa) -> None:
+    """The controller ignores the write: the user must hear about it."""
+    _, transport = spa
+    answer = transport.write
+
+    async def ignore_filter_writes(data: bytes) -> None:
+        if data[3:5].hex() != "bf23":
+            await answer(data)
+
+    with (
+        patch.object(transport, "write", ignore_filter_writes),
+        pytest.raises(HomeAssistantError),
+    ):
+        await hass.services.async_call(
+            "time",
+            "set_value",
+            {ATTR_ENTITY_ID: "time.whirlpool_filter_cycle_1_start", "time": "09:30:00"},
+            blocking=True,
+        )
+    assert hass.states.get("time.whirlpool_filter_cycle_1_start").state == "08:00:00"

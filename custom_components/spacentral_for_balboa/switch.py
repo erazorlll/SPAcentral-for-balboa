@@ -133,10 +133,9 @@ class BalboaFilterCycle2(BalboaEntity, SwitchEntity):
         return bool(cycles and cycles.cycle_2_enabled)
 
     async def _set(self, enabled: bool) -> None:
-        cycles = self.spa.filter_cycles
-        if cycles is None or cycles.cycle_2_enabled == enabled:
-            return
-        await self._client.set_filter_cycles(replace(cycles, cycle_2_enabled=enabled))
+        await self._change_filter_cycles(
+            lambda cycles: replace(cycles, cycle_2_enabled=enabled)
+        )
 
     async def async_turn_on(self, **kwargs: Any) -> None:
         await self._set(True)

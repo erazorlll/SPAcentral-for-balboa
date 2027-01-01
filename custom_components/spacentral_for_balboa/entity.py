@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
+
 from homeassistant.const import CONF_MAC
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.device_registry import CONNECTION_NETWORK_MAC, DeviceInfo
 from homeassistant.helpers.entity import Entity
 
-from .balboa import SpaClient, SpaState
+from .balboa import FilterCycles, SpaClient, SpaState
 from .const import DOMAIN, MANUFACTURER
 from .identity import device_key, entity_unique_id
 
@@ -47,6 +50,16 @@ class BalboaEntity(Entity):
     def available(self) -> bool:
         """False as soon as frames stop arriving, not just on a closed socket."""
         return self._client.available
+
+    async def _change_filter_cycles(
+        self, change: Callable[[FilterCycles], FilterCycles]
+    ) -> None:
+        try:
+            await self._client.change_filter_cycles(change)
+        except TimeoutError as err:
+            raise HomeAssistantError(
+                translation_domain=DOMAIN, translation_key="filter_cycles_not_changed"
+            ) from err
 
     async def async_added_to_hass(self) -> None:
         """Subscribe to the push updates the controller sends every ~300 ms."""

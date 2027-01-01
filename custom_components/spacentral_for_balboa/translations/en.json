@@ -103,6 +103,9 @@
     }
   },
   "exceptions": {
+    "filter_cycles_not_changed": {
+      "message": "The spa did not confirm the new filter cycle setting. Please check it and try again."
+    },
     "reminder_not_cleared": {
       "message": "The spa did not confirm that the reminder was cleared. Please check the control panel."
     },

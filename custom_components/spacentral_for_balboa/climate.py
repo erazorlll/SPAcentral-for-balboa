@@ -67,7 +67,7 @@ class BalboaClimate(BalboaEntity, ClimateEntity):
         self._attr_translation_key = None
 
     @property
-    def temperature_unit(self) -> str:
+    def native_temperature_unit(self) -> str:
         """Follow the controller, which can be switched between °C and °F."""
         if self._client.temperature_unit is TemperatureUnit.FAHRENHEIT:
             return UnitOfTemperature.FAHRENHEIT
@@ -86,7 +86,7 @@ class BalboaClimate(BalboaEntity, ClimateEntity):
         return LIMITS[self._client.temperature_unit][1]
 
     @property
-    def current_temperature(self) -> float | None:
+    def native_current_temperature(self) -> float | None:
         """The same value as the water temperature sensor.
 
         Includes a recent reading kept while the controller reports none; the
@@ -96,7 +96,7 @@ class BalboaClimate(BalboaEntity, ClimateEntity):
         return water.value if water else None
 
     @property
-    def target_temperature(self) -> float | None:
+    def native_target_temperature(self) -> float | None:
         """The confirmed value, or a still-in-flight write's requested value.
 
         Without this, the card would flash to the requested value on click
@@ -108,6 +108,10 @@ class BalboaClimate(BalboaEntity, ClimateEntity):
         if (pending := self._client.pending_target_temperature) is not None:
             return pending
         return self.spa.status.target_temperature if self.spa.status else None
+
+    temperature_unit = native_temperature_unit
+    current_temperature = native_current_temperature
+    target_temperature = native_target_temperature
 
     @property
     def hvac_mode(self) -> HVACMode | None:
