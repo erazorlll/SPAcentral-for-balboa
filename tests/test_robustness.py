@@ -12,7 +12,7 @@ import pytest
 from balboa import FrameReader, SpaClient, StatusUpdate, ToggleItem, parse_frame
 from balboa.const import SpaMode
 from balboa.framing import build_frame
-from balboa.messages import FaultLogEntry, FilterCycles
+from balboa.messages import ControlConfiguration2, FaultLogEntry, FilterCycles
 from balboa.state import SpaState
 from balboa.transport import TcpTransport, Transport
 
@@ -625,3 +625,18 @@ def test_the_captured_log_starts_over_after_24_entries() -> None:
     assert faults[0].counter & 0x7F == 24
     assert faults[24].raw[7:-2] == faults[0].raw[7:-2] != faults[23].raw[7:-2]
     assert faults[25].raw[7:-2] == faults[1].raw[7:-2]
+
+
+# ── Lights ────────────────────────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    ("lights", "expected"),
+    [(0x01, (True, False)), (0x05, (True, True)), (0x41, (True, True))],
+)
+def test_the_second_light_is_found(lights: int, expected: tuple[bool, bool]) -> None:
+    """0x05 is what pybalboa's captures of two real spas carry."""
+    data = bytes([0x06, 0x00, lights, 0x10, 0x00, 0x00])
+    message = parse_frame(build_frame(0x0A, b"\xbf\x2e", data))
+    assert isinstance(message, ControlConfiguration2)
+    assert message.lights == expected
