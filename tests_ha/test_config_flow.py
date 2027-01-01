@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -12,6 +13,11 @@ from homeassistant.core import HomeAssistant
 from homeassistant.data_entry_flow import FlowResultType
 from homeassistant.helpers.service_info.dhcp import DhcpServiceInfo
 
+from custom_components.spacentral_for_balboa.config_flow import (
+    CannotConnectError,
+    NoDataError,
+    _probe,
+)
 from custom_components.spacentral_for_balboa.const import (
     CONF_CONNECTION,
     CONF_DEVICE_PATH,
@@ -292,3 +298,39 @@ async def test_reconfigure_keeps_the_entry(hass: HomeAssistant) -> None:
     assert result["reason"] == "reconfigure_successful"
     assert entry.data[CONF_HOST] == "192.168.0.77"
     assert entry.entry_id == entry_id_before
+
+
+@pytest.mark.parametrize(
+    ("opens", "error"), [(True, NoDataError), (False, CannotConnectError)]
+)
+async def test_a_silent_spa_is_told_from_a_dead_gateway(opens: bool, error: type) -> None:
+    class Silent:
+        description = "silent"
+        connected = False
+
+        async def connect(self) -> None:
+            if not opens:
+                raise ConnectionError("refused")
+            self.connected = True
+
+        async def read(self) -> bytes:
+            await asyncio.sleep(3600)
+            return b""
+
+        async def write(self, data: bytes) -> None: ...
+
+        async def close(self) -> None:
+            self.connected = False
+
+    with (
+        patch(
+            "custom_components.spacentral_for_balboa.build_transport",
+            return_value=Silent(),
+        ),
+        patch(
+            "custom_components.spacentral_for_balboa.balboa.client.CONFIGURATION_TIMEOUT",
+            0.05,
+        ),
+        pytest.raises(error),
+    ):
+        await _probe({})

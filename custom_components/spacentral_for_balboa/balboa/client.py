@@ -148,6 +148,7 @@ class SpaClient:
         self._filter_cycles_event = asyncio.Event()
         self._last_fault_request: float = 0.0
         self.unknown_messages = 0
+        self.link_opened = False
         self._water = WaterTemperatureTracker()
 
         self._pending_target_temperature: float | None = None
@@ -232,11 +233,13 @@ class SpaClient:
     async def connect(self) -> bool:
         """Connect and wait for the configuration. False if that did not work."""
         self._shutdown = False
+        self.link_opened = False
         try:
             await self._transport.connect()
         except ConnectionError as err:
             _LOGGER.debug("connect failed: %s", err)
             return False
+        self.link_opened = True
 
         self._start_tasks()
         await self._request_configuration()

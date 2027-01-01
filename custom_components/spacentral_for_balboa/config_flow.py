@@ -72,7 +72,7 @@ async def _probe(data: dict[str, Any]) -> dict[str, Any]:
     client = SpaClient(transport)
     try:
         if not await client.connect():
-            if client.frames_read:
+            if client.link_opened:
                 raise NoDataError
             raise CannotConnectError
         return {
