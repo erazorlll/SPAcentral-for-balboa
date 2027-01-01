@@ -138,7 +138,10 @@ class SpaClient:
         self._configured = asyncio.Event()
         self._shutdown = False
 
+        #: Zero until the current link has delivered a frame.
         self._last_frame_at: float = 0.0
+        self._link_opened_at: float = 0.0
+        #: Likewise for a status, the only frame that carries the spa's state.
         self._last_status_at: float = 0.0
         self._status_count = 0
         self._status_event = asyncio.Event()
@@ -177,14 +180,15 @@ class SpaClient:
 
     @property
     def available(self) -> bool:
-        """Connected *and* actually receiving data.
+        """Connected *and* actually receiving the spa's state.
 
-        A gateway can keep the socket open while the serial side has died; only
-        the frame clock reveals that.
+        A gateway can keep the socket open while the serial side has died, and
+        an adapter that returns what we send delivers frames without a spa;
+        only the status clock reveals that.
         """
-        if not self._transport.connected or not self._last_frame_at:
+        if not self._transport.connected or not self._last_status_at:
             return False
-        return time.monotonic() - self._last_frame_at < STALE_AFTER
+        return time.monotonic() - self._last_status_at < STALE_AFTER
 
     @property
     def pending_target_temperature(self) -> float | None:
@@ -278,16 +282,15 @@ class SpaClient:
             self._gap_task,
             self._fault_task,
         )
-        for task in tasks:
-            if task is not None:
-                task.cancel()
-        for task in tasks:
-            if task is not None:
-                with contextlib.suppress(asyncio.CancelledError, Exception):
-                    await task
-        self._monitor_task = self._reader_task = None
-        self._gap_task = self._fault_task = None
-        await self._transport.close()
+        running = [task for task in tasks if task is not None]
+        for task in running:
+            task.cancel()
+        try:
+            await asyncio.gather(*running, return_exceptions=True)
+        finally:
+            self._monitor_task = self._reader_task = None
+            self._gap_task = self._fault_task = None
+            await self._transport.close()
 
     def apply_manual_hardware(self, hardware: ControlConfiguration2) -> None:
         """Fill in what the controller never answered, from user-entered counts.
@@ -737,7 +740,8 @@ class SpaClient:
 
     def _start_tasks(self) -> None:
         self._reader.reset()
-        self._last_frame_at = time.monotonic()
+        self._last_frame_at = self._last_status_at = 0.0
+        self._link_opened_at = time.monotonic()
         self._last_fault_request = time.monotonic()
         if self._reader_task is None or self._reader_task.done():
             self._reader_task = asyncio.create_task(self._read_loop())
@@ -926,59 +930,65 @@ class SpaClient:
 
     async def _monitor_loop(self) -> None:
         """Watch the frame clock and rebuild the connection when it stops."""
-        attempt = 0
+        backoff = INITIAL_BACKOFF
         was_available = True
 
         while not self._shutdown:
-            await asyncio.sleep(MONITOR_INTERVAL)
-            # `disconnect()` flips the flag from another task while we sleep, so
-            # this is reachable even though mypy narrows it out of the loop test.
-            if self._shutdown:
-                return  # type: ignore[unreachable]
-
-            now = time.monotonic()
-            silent_for = now - self._last_frame_at
-            available = self.available
-            # The water temperature's time limits run out while the frames
-            # stay the same, so nothing in `_handle` would notice them.
-            water_changed = self._refresh_water_temperature(now)
-            if available != was_available or water_changed:
-                was_available = available
-                self._notify()
-
-            if self._transport.connected and silent_for < RECONNECT_AFTER:
-                attempt = 0
-                now = time.monotonic()
-                if now - self._last_fault_request > FAULT_LOG_INTERVAL:
-                    self._last_fault_request = now
-                    await self.read_fault_log()
-                continue
-
-            if self._transport.connected:
-                _LOGGER.info(
-                    "%s: no data for %.0fs, reconnecting", self.description, silent_for
-                )
-                await self._transport.close()
-
-            delay = min(
-                INITIAL_BACKOFF * 2**attempt + uniform(0, INITIAL_BACKOFF), MAX_BACKOFF
-            )
-            attempt += 1
-            await asyncio.sleep(delay)
-            if self._shutdown:  # same as above: set concurrently by disconnect()
-                return  # type: ignore[unreachable]
-
             try:
-                await self._transport.connect()
-            except ConnectionError as err:
-                _LOGGER.debug("%s: reconnect failed: %s", self.description, err)
-                continue
+                await asyncio.sleep(MONITOR_INTERVAL)
+                # `disconnect()` flips the flag from another task while we sleep, so
+                # this is reachable even though mypy narrows it out of the loop test.
+                if self._shutdown:
+                    return  # type: ignore[unreachable]
 
-            _LOGGER.info("%s: reconnected", self.description)
-            attempt = 0
-            self._start_tasks()
-            await self._request_configuration()
-            self._start_fault_sweep()
+                now = time.monotonic()
+                silent_for = now - max(self._last_frame_at, self._link_opened_at)
+                available = self.available
+                # The water temperature's time limits run out while the frames
+                # stay the same, so nothing in `_handle` would notice them.
+                water_changed = self._refresh_water_temperature(now)
+                if available != was_available or water_changed:
+                    was_available = available
+                    self._notify()
+
+                if self._transport.connected and silent_for < RECONNECT_AFTER:
+                    # An open link alone proves nothing: a gateway accepts
+                    # connections while the spa behind it is off.
+                    if self._last_status_at:
+                        backoff = INITIAL_BACKOFF
+                    now = time.monotonic()
+                    if now - self._last_fault_request > FAULT_LOG_INTERVAL:
+                        self._last_fault_request = now
+                        self._start_fault_sweep()
+                    continue
+
+                if self._transport.connected:
+                    _LOGGER.info(
+                        "%s: no data for %.0fs, reconnecting",
+                        self.description,
+                        silent_for,
+                    )
+                    await self._transport.close()
+
+                delay = min(backoff + uniform(0, INITIAL_BACKOFF), MAX_BACKOFF)
+                backoff = min(backoff * 2, MAX_BACKOFF)
+                await asyncio.sleep(delay)
+                if self._shutdown:  # same as above: set concurrently by disconnect()
+                    return  # type: ignore[unreachable]
+
+                try:
+                    await self._transport.connect()
+                except ConnectionError as err:
+                    _LOGGER.debug("%s: reconnect failed: %s", self.description, err)
+                    continue
+
+                _LOGGER.info("%s: reconnected", self.description)
+                self._start_tasks()
+                await self._request_configuration()
+                self._start_fault_sweep()
+            except Exception:
+                _LOGGER.exception("%s: connection monitor failed", self.description)
+                await asyncio.sleep(MAX_BACKOFF)
 
 
 def _significant_change(old: StatusUpdate, new: StatusUpdate) -> bool:

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import time
 from collections.abc import AsyncIterator
 from dataclasses import replace
 
@@ -36,6 +37,7 @@ def _client_with(state: SpaState) -> tuple[SpaClient, FakeTransport]:
     transport = FakeTransport([])
     client = SpaClient(transport)
     client._state = state
+    client._last_status_at = time.monotonic()
     transport._connected = True
     return client, transport
 
@@ -988,11 +990,12 @@ async def test_hold_is_refused_outside_normal_operation(
 
 
 async def test_hold_is_refused_on_a_stale_status(single_speed_state: SpaState) -> None:
-    """Other frames can keep the link available while the status is old."""
+    """Other frames can keep the link open while the status is old."""
     client, transport = _hold_client(single_speed_state)
     client._last_frame_at = client._last_status_at
     client._last_status_at -= 60
-    assert client.available
+    assert client.connected
+    assert not client.available
     with pytest.raises(ValueError, match="cannot be switched"):
         await client.set_hold(True)
     assert transport.written == []

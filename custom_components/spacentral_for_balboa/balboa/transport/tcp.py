@@ -70,5 +70,5 @@ class TcpTransport(Transport):
             return
         writer.close()
         # Closing is best effort: the peer may already be gone.
-        with contextlib.suppress(OSError, asyncio.CancelledError):
+        with contextlib.suppress(OSError):
             await writer.wait_closed()

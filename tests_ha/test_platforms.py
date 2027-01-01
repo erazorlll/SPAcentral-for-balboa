@@ -43,6 +43,7 @@ from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.event import async_track_state_change_event
 
+from custom_components.spacentral_for_balboa import async_setup_entry
 from custom_components.spacentral_for_balboa.balboa import (
     water_temperature as water_module,
 )
@@ -1033,3 +1034,20 @@ def test_climate_provides_the_native_names() -> None:
         "native_current_temperature",
         "native_target_temperature",
     } <= vars(BalboaClimate).keys()
+
+
+async def test_a_cancelled_setup_leaves_nothing_running(hass: HomeAssistant) -> None:
+    transport = ReplayTransport([])
+    entry = MockConfigEntry(domain=DOMAIN, data={CONF_CONNECTION: CONNECTION_GATEWAY})
+    before = asyncio.all_tasks()
+    with patch(
+        "custom_components.spacentral_for_balboa.build_transport",
+        return_value=transport,
+    ):
+        setup = asyncio.create_task(async_setup_entry(hass, entry))
+        await asyncio.sleep(0.05)
+        assert transport.connected
+        setup.cancel()
+        await asyncio.gather(setup, return_exceptions=True)
+    assert not transport.connected
+    assert not {t for t in asyncio.all_tasks() - before if not t.done()}
