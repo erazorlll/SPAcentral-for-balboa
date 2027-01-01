@@ -58,6 +58,7 @@ from custom_components.spacentral_for_balboa.balboa.messages import (
     parse_frame,
 )
 from custom_components.spacentral_for_balboa.balboa.transport import Transport
+from custom_components.spacentral_for_balboa.climate import BalboaClimate
 from custom_components.spacentral_for_balboa.const import (
     CONF_CONNECTION,
     CONF_IDENTITY_SOURCE,
@@ -1023,3 +1024,12 @@ async def test_last_fault_sensor_exists_without_data(hass: HomeAssistant, spa) -
 async def test_last_fault_is_requested_during_setup(hass: HomeAssistant, spa) -> None:
     _, transport = spa
     assert any(f.hex() == "7e080abf222000001c7e" for f in transport.written)
+
+
+def test_climate_provides_the_native_names() -> None:
+    """Home Assistant drops the old names in 2027.11."""
+    assert {
+        "native_temperature_unit",
+        "native_current_temperature",
+        "native_target_temperature",
+    } <= vars(BalboaClimate).keys()
